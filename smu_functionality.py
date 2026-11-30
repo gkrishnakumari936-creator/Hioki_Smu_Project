@@ -427,6 +427,12 @@ class MeasurementController:
 
         self.run_start_time = None
         self.graph_time_offset = 0.0
+        # Actual measurement timing for GUI
+        self.timing_count = 0
+        self.timing_first_time = None
+        self.timing_last_time = None
+        self.actual_interval_ms = None
+        self.actual_rate = None
 
         self._closing = False
 
@@ -508,7 +514,9 @@ class MeasurementController:
     # RESULTS COMING FROM THE RUN THREADS
     # ========================================================
 
-    def _poll_measurement(self):  #takes the readings produced by the measurement thread and makes them available to the GUI, graph, and Excel file.
+    
+    def _poll_measurement(self): #takes the readings produced by the measurement thread and makes them available to the GUI, graph, and Excel file.
+        # Collect measurement results and update the GUI.
         got_point = False
 
         while True:
@@ -517,58 +525,159 @@ class MeasurementController:
             except queue.Empty:
                 break
 
+            # ====================================================
+            # NEW MEASUREMENT POINT
+            # ====================================================
             if kind == "point":
+
                 voltage, current, t = data[:3]
+
+                # Get the set voltage (used during voltage sweep)
                 set_voltage = data[3] if len(data) > 3 else voltage
+
+                # ====================================================
+                # ACTUAL MEASUREMENT TIMING
+                # ====================================================
+
+                self.timing_count += 1
+
+                if self.timing_first_time is None:
+                    self.timing_first_time = t
+
+                self.timing_last_time = t
+
+                if self.timing_count >= 2:
+
+                    elapsed = (
+                        self.timing_last_time - self.timing_first_time
+                    )
+
+                    if elapsed > 0:
+
+                        intervals = self.timing_count - 1
+
+                        # Average interval in milliseconds
+                        self.actual_interval_ms = (
+                            elapsed * 1000.0 / intervals
+                        )
+
+                        # Actual readings per second
+                        self.actual_rate = intervals / elapsed
+
+                        self._emit(
+                            "timing",
+                            f"{self.actual_interval_ms:.3f}",
+                            f"{self.actual_rate:.2f}",
+                            self.timing_count,
+                        )
+
+                else:
+                    self._emit(
+                        "timing",
+                        "--",
+                        "--",
+                        self.timing_count,
+                    )
+
+                # ====================================================
+                # STORE MEASUREMENT VALUES
+                # ====================================================
 
                 self.v_values.append(voltage)
                 self.i_values.append(current)
                 self.set_values.append(set_voltage)
                 self.time_values.append(t - self.graph_time_offset)
 
+                # ====================================================
+                # SAVE LIVE OR SWEEP READINGS
+                # ====================================================
+
                 if self.measurement_mode == "live":
+
                     self.live_rows.append(
-                        [len(self.live_rows) + 1, round(t, 6), voltage, current]
+                        [
+                            len(self.live_rows) + 1,
+                            round(t, 6),
+                            voltage,
+                            current,
+                        ]
                     )
-                    self._emit("points", f"Points: {len(self.live_rows)}")
+
+                    self._emit(
+                        "points",
+                        f"Points: {len(self.live_rows)}",
+                    )
 
                 elif self.measurement_mode == "sweep":
+
                     self.sweep_rows.append(
-                        [len(self.sweep_rows) + 1, round(t, 6),
-                         set_voltage, voltage, current]
+                        [
+                            len(self.sweep_rows) + 1,
+                            round(t, 6),
+                            set_voltage,
+                            voltage,
+                            current,
+                        ]
                     )
+
                     self._emit(
                         "points",
                         f"Points: {len(self.sweep_rows)} / {self.sweep_total}",
                     )
 
+                # Update latest reading
                 self._emit("point", voltage, current)
 
+                # ====================================================
+                # LIMIT GRAPH POINTS
+                # ====================================================
+
                 if len(self.v_values) > MAX_POINTS:
+
                     del self.v_values[0]
                     del self.i_values[0]
                     del self.set_values[0]
                     del self.time_values[0]
+
                     self.trimmed += 1
 
                 got_point = True
 
+            # ====================================================
+            # STATUS EVENT
+            # ====================================================
+
             elif kind == "status":
+
                 self._emit("status", str(data))
 
                 if "CH1 ON" in str(data):
                     self._emit("output", "CH1: ON")
 
+            # ====================================================
+            # MEASUREMENT COMPLETED
+            # ====================================================
+
             elif kind == "done":
+
                 message, had_problem = data
 
                 self.mode_running = False
+
                 self._emit("run_state")
                 self._emit("status", message)
-                self._emit("output", "CH1: CHECK" if had_problem else "CH1: OFF")
 
-                # Run finished -> store the readings
+                self._emit(
+                    "output",
+                    "CH1: CHECK" if had_problem else "CH1: OFF",
+                )
+
+                # Save completed readings to Excel
                 self.save_run(self.measurement_mode)
+
+        # ========================================================
+        # REDRAW GRAPH
+        # ========================================================
 
         if got_point:
             self._emit("redraw")
@@ -619,6 +728,14 @@ class MeasurementController:
 
         self.run_start_time = time.monotonic()
         self.graph_time_offset = 0.0
+        # Reset timing statistics for the new run
+        self.timing_count = 0
+        self.timing_first_time = None
+        self.timing_last_time = None
+        self.actual_interval_ms = None
+        self.actual_rate = None
+
+        self._emit("timing", "--", "--", 0)
 
         self.v_values.clear()
         self.i_values.clear()

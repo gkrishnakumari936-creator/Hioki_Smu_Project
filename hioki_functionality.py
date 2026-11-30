@@ -287,11 +287,12 @@ def close_all():            #stops the background monitoring loop and closes all
 # HIOKI SETTINGS
 # ============================================================
 
-IP_ADDRESS = "192.168.1.200"
+IP_ADDRESS = "192.168.1.2"
 PORT = 3500
 
 # name used for the "who is using the instrument" rule
 OWNER = "Hioki page"
+IDLE_CHECK = False      # False = never auto-disconnect while the page is open  
 
 DEFAULT_FREQUENCY_KHZ = 100.00
 DEFAULT_INTERVAL_MS = 1
@@ -429,6 +430,7 @@ class HiokiWorker(threading.Thread):
         old_timeout = self.sock.gettimeout()
 
         try:
+            self.flush_input()   
 
             self.sock.settimeout(timeout)
 
@@ -803,8 +805,9 @@ class HiokiWorker(threading.Thread):
 
                 self.send_command(":TRIGger EXTernal")
 
-                time.sleep(0.001)
-
+                time.sleep(0.3)
+                self.flush_input()
+                time.sleep(0.1)
                 self.flush_input()
 
         except Exception:
@@ -1032,7 +1035,8 @@ class HiokiWorker(threading.Thread):
                     )
 
             elif (
-                not self.live_measurement
+                IDLE_CHECK
+                and not self.live_measurement
                 and now >= next_idle_check
             ):
 
