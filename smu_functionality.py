@@ -11,7 +11,7 @@ from openpyxl.styles import Font, Alignment
 from openpyxl.utils import get_column_letter
 
 from hioki_functionality import (
-    get_socket, drop_socket, acquire, release, busy_other,
+    get_socket, drop_socket, acquire, release, busy_other, _add_event,
 )
 
 
@@ -22,8 +22,9 @@ from hioki_functionality import (
 SMU_IP = "192.168.2.166"
  # "SMU_IP":"169.254.5.2"
 SMU_PORT = 5025
-SMU_TIMEOUT = 4.0
-
+SMU_TIMEOUT = 10.0
+HEARTBEAT_S = 5.0     # when idle, ask the SMU "*OPC?" every 5 s to keep the link alive
+RECONNECT_S = 3.0     # when disconnected, try to reconnect every 3 s
 
 SMU_OWNER = "SMU page"
 
@@ -91,24 +92,49 @@ class SMUWorker(threading.Thread):
         self.output_on = False
         self.running = True
         self.rx_buffer = b""
+        self._last_try = 0.0            
+        self._lost_announced = False    
 
-    def _connect_socket(self):  #To establish a communication connection between Python and the SMU.
+    def _connect_socket(self):
         self.sock = get_socket("SMU", SMU_IP, SMU_PORT, SMU_TIMEOUT)
         self.rx_buffer = b""
         self.connected = True
 
-    def _write(self, command):  #To send SCPI commands from Python to the SMU.
-        if self.sock is None or not self.connected:
-            raise RuntimeError("SMU is not connected")
-        self.sock.sendall((command.strip() + "\n").encode("ascii"))
+    def _current_socket(self):
+        """Always use the shared socket. If it was replaced, notice it."""
+        sock = get_socket("SMU", SMU_IP, SMU_PORT, SMU_TIMEOUT, drain=False)
 
-    def _readline(self):  #To receive the measurement or response sent by the SMU through the Ethernet connection.
-        if self.sock is None or not self.connected:
+        if sock is not self.sock:
+            self.sock = sock
+            self.rx_buffer = b""
+
+            if self.output_on:
+                # new connection in the middle of a run: stop for safety
+                self.output_on = False
+                raise ConnectionError(
+                    "SMU connection was re-established; the run was stopped for safety."
+                )
+
+        return sock
+
+    def _write(self, command):
+        if not self.connected:
             raise RuntimeError("SMU is not connected")
+        sock = self._current_socket()
+        sock.sendall((command.strip() + "\n").encode("ascii"))
+
+    def _readline(self):
+        if not self.connected:
+            raise RuntimeError("SMU is not connected")
+        sock = self._current_socket()
 
         while b"\n" not in self.rx_buffer:
-            chunk = self.sock.recv(4096)
-            
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                self.rx_buffer = b""
+                raise TimeoutError("SMU did not reply in time")
+
             if not chunk:
                 drop_socket("SMU", "The SMU closed the TCP connection.")
                 self.connected = False
@@ -263,12 +289,57 @@ class SMUWorker(threading.Thread):
 
         raise ValueError(f"Unknown SMU command: {action}")
 
-    def run(self):  #background worker that continuously waits for commands from your Tkinter application and executes them on the SMU.
+    def _try_reconnect(self):
+        try:
+            self._connect()
+            self._lost_announced = False
+            print("[SMU] reconnected")
+            return True
+        except Exception:
+            self.connected = False
+            drop_socket("SMU", notify=False)
+            if not self._lost_announced:      # show the popup only once
+                self._lost_announced = True
+                _add_event(
+                    "SMU",
+                    "The instrument stopped responding "
+                    "(switched off, cable unplugged or network lost).",
+                )
+            return False
+
+    def _heartbeat(self):
+        """Light query while idle. If it fails, reconnect."""
+        try:
+            self._request("*OPC?")
+            return
+        except Exception as exc:
+            print(f"[SMU] heartbeat failed ({type(exc).__name__}: {exc}); reconnecting")
+
+        self.connected = False
+        drop_socket("SMU", notify=False)
+        self._try_reconnect()
+    def run(self):
+        last_activity = time.monotonic()
+
         while self.running:
             try:
                 item = self.commands.get(timeout=0.1)
             except queue.Empty:
+                now = time.monotonic()
+
+                if self.output_on or busy_other("SMU", SMU_OWNER):
+                    continue
+
+                if self.connected:
+                    if now - last_activity > HEARTBEAT_S:
+                        self._heartbeat()
+                        last_activity = time.monotonic()
+                elif now - self._last_try > RECONNECT_S:   # keep retrying
+                    self._last_try = now
+                    self._try_reconnect()
                 continue
+
+            last_activity = time.monotonic()
 
             if item is None:
                 break

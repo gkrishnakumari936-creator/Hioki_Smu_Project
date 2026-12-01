@@ -57,6 +57,52 @@ FONT_BOLD = ("Segoe UI", 10, "bold")
 BADGE_GREEN = GREEN
 BADGE_RED = RED
 
+CS_COLOR = "#2563eb"   # blue -> LEFT  axis
+CP_COLOR = "#ef4444"   # red  -> RIGHT axis
+
+# ============================================================
+# PARAMETER UNITS   name -> (unit shown, multiplier from instrument value)
+# The Hioki sends base SI units. Capacitance is shown in pF,
+# inductance in uH, everything else in its normal unit.
+# ============================================================
+
+PARAM_UNITS = {
+    "Z":   ("Ω",    1.0),
+    "Y":   ("S",    1.0),
+    "θ":   ("deg",  1.0),
+    "Cs":  ("pF",   1e12),
+    "Cp":  ("pF",   1e12),
+    "D":   ("",     1.0),
+    "Ls":  ("µH",   1e6),
+    "Lp":  ("µH",   1e6),
+    "Q":   ("",     1.0),
+    "Rs":  ("Ω",    1.0),
+    "Rp":  ("Ω",    1.0),
+    "G":   ("S",    1.0),
+    "X":   ("Ω",    1.0),
+    "B":   ("S",    1.0),
+    "Rdc": ("Ω",    1.0),
+    "σ":   ("S/m",  1.0),
+    "ε":   ("",     1.0),
+}
+
+# How the Hioki sends the values when a parameter is set to OFF:
+#   False -> OFF parameters are NOT sent (values come only for the active
+#            parameters, in order)  <- normal for the IM3536
+#   True  -> every slot is sent, even the OFF ones
+OFF_SLOTS_IN_OUTPUT = False
+
+GRAPH_CHOICES = ["Parameter 1", "Parameter 2", "Parameter 3", "Parameter 4"]
+
+
+def unit_of(name):
+    return PARAM_UNITS.get(name, ("", 1.0))
+
+
+def label_of(name):
+    unit = unit_of(name)[0]
+    return f"{name} ({unit})" if unit else name
+
 
 def apply_theme(root, style):
 
@@ -115,6 +161,10 @@ def apply_theme(root, style):
         bordercolor=[("focus", BLUE)]
     )
 
+    # radio buttons (graph style)
+    style.configure("TRadiobutton", background=CARD, foreground=TEXT, font=FONT)
+    style.map("TRadiobutton", background=[("active", CARD)])
+
     # live value read-outs
     style.configure(
         "Value.TLabel", background=CARD, foreground=BLUE,
@@ -160,18 +210,24 @@ class HiokiApp:
         self.worker = HiokiWorker(self.result_queue)
         self.worker.start()
 
-        # GRAPH DATA
+        # GRAPH DATA  (time, gap, and one list per parameter slot 1..4)
 
         self.no_data = deque(maxlen=MAX_POINTS)
         self.time_data = deque(maxlen=MAX_POINTS)
         self.gap_data = deque(maxlen=MAX_POINTS)
-        self.value1_data = deque(maxlen=MAX_POINTS)
-        self.value2_data = deque(maxlen=MAX_POINTS)
+        self.slot_data = [deque(maxlen=MAX_POINTS) for _ in range(4)]
 
-        self.names = [
-            DEFAULT_PARAMETERS[0],
-            DEFAULT_PARAMETERS[1]
-        ]
+        # which parameters are on the graph: (left axis slot, right axis slot)
+        self.graph_slots = (0, 1)
+
+        # Dots = dots + line (default), Line = straight line only
+        self.graph_style = tk.StringVar(value="Dots")
+
+        # parameter names / mapping used by the CURRENT run
+        self.run_names = list(DEFAULT_PARAMETERS)
+        self.enabled_slots = []
+        self.slot_to_index = {}
+        self.compute_run_setup(self.run_names)
 
         # TIMING
 
@@ -221,6 +277,34 @@ class HiokiApp:
         # GRAPH UPDATE
 
         self.root.after(GRAPH_UPDATE_MS, self.update_graph)
+
+    # ========================================================
+    # RUN SETUP  (which value in the instrument output = which parameter)
+    # ========================================================
+
+    def compute_run_setup(self, names):
+
+        self.run_names = list(names)
+
+        self.enabled_slots = [
+            k for k, name in enumerate(self.run_names) if name != "OFF"
+        ]
+
+        self.slot_to_index = {}
+
+        for position, slot in enumerate(self.enabled_slots):
+            self.slot_to_index[slot] = slot if OFF_SLOTS_IN_OUTPUT else position
+
+    def graph_problem(self, names, a, b):
+        """Return a message if the chosen graph parameters can't be drawn."""
+        if a == b:
+            return "Choose two different parameters for the graph."
+        if names[a] == "OFF" or names[b] == "OFF":
+            return (
+                "A parameter that is set to OFF cannot be drawn.\n"
+                "Choose parameters that are not OFF."
+            )
+        return None
 
     # ========================================================
     # BUILD GUI
@@ -384,6 +468,31 @@ class HiokiApp:
 
             self.parameter_boxes.append(combo)
 
+        # which two parameters are drawn on the graph
+        self.graph_left_var = tk.StringVar(value=GRAPH_CHOICES[0])
+        self.graph_right_var = tk.StringVar(value=GRAPH_CHOICES[1])
+
+        ttk.Label(
+            parameter_frame, text="Graph left axis:"
+        ).grid(row=2, column=0, padx=5, pady=8, sticky="w")
+
+        left_box = ttk.Combobox(
+            parameter_frame, textvariable=self.graph_left_var,
+            values=GRAPH_CHOICES, state="readonly", width=12
+        )
+        left_box.grid(row=2, column=1, padx=5, pady=8)
+        left_box.bind("<<ComboboxSelected>>", self.graph_selection_changed)
+
+        ttk.Label(
+            parameter_frame, text="Graph right axis:"
+        ).grid(row=2, column=2, padx=5, pady=8, sticky="w")
+
+        right_box = ttk.Combobox(
+            parameter_frame, textvariable=self.graph_right_var,
+            values=GRAPH_CHOICES, state="readonly", width=12
+        )
+        right_box.grid(row=2, column=3, padx=5, pady=8)
+        right_box.bind("<<ComboboxSelected>>", self.graph_selection_changed)
 
         row2 = ttk.Frame(self.root)
         row2.pack(fill="x", padx=12, pady=6)
@@ -420,20 +529,20 @@ class HiokiApp:
 
         live_frame = ttk.LabelFrame(
             row2,
-            text="Live Measurement",
+            text="Live Measurement (graph parameters)",
             padding=10
         )
 
         live_frame.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
 
-        self.value1_label = ttk.Label(live_frame, text="Value 1: --", style="Value.TLabel")
-        self.value1_label.grid(row=0, column=0, padx=30, pady=5)
+        self.value1_label = ttk.Label(live_frame, text="--", style="Value.TLabel")
+        self.value1_label.grid(row=0, column=0, padx=20, pady=5)
 
-        self.value2_label = ttk.Label(live_frame, text="Value 2: --", style="Value.TLabel")
-        self.value2_label.grid(row=0, column=1, padx=30, pady=5)
+        self.value2_label = ttk.Label(live_frame, text="--", style="Value.TLabel")
+        self.value2_label.grid(row=0, column=1, padx=20, pady=5)
 
         # ====================================================
-        # RECENT READINGS
+        # RECENT READINGS  (all 4 parameter slots)
         # ====================================================
 
         readings_frame = ttk.LabelFrame(
@@ -444,7 +553,7 @@ class HiokiApp:
 
         readings_frame.pack(fill="x", padx=12, pady=6)
 
-        columns = ("no", "time", "gap", "value1", "value2")
+        columns = ("no", "time", "gap", "p1", "p2", "p3", "p4")
 
         self.readings_tree = ttk.Treeview(
             readings_frame,
@@ -456,14 +565,15 @@ class HiokiApp:
         self.readings_tree.heading("no", text="No.")
         self.readings_tree.heading("time", text="Time (ms)")
         self.readings_tree.heading("gap", text="Actual Gap (ms)")
-        self.readings_tree.heading("value1", text="Value 1")
-        self.readings_tree.heading("value2", text="Value 2")
 
-        self.readings_tree.column("no", width=70, anchor="center")
-        self.readings_tree.column("time", width=160, anchor="center")
-        self.readings_tree.column("gap", width=160, anchor="center")
-        self.readings_tree.column("value1", width=200, anchor="center")
-        self.readings_tree.column("value2", width=200, anchor="center")
+        self.readings_tree.column("no", width=60, anchor="center")
+        self.readings_tree.column("time", width=120, anchor="center")
+        self.readings_tree.column("gap", width=120, anchor="center")
+
+        for k in range(4):
+            self.readings_tree.column(f"p{k + 1}", width=160, anchor="center")
+
+        self.update_table_headings()
 
         self.readings_tree.tag_configure("odd", background="#f5f8fc")
         self.readings_tree.tag_configure("even", background="#ffffff")
@@ -471,7 +581,7 @@ class HiokiApp:
         self.readings_tree.pack(fill="x", padx=5, pady=5)
 
         # ====================================================
-        # GRAPH
+        # GRAPH  (ONE plot: left Y axis and right Y axis)
         # ====================================================
 
         graph_frame = ttk.LabelFrame(
@@ -482,54 +592,70 @@ class HiokiApp:
 
         graph_frame.pack(fill="both", expand=True, padx=12, pady=(6, 12))
 
+        # ---- graph style option: Dots / Line ----
+        style_bar = tk.Frame(graph_frame, bg=CARD)
+        style_bar.pack(fill="x", padx=5, pady=(0, 4))
+
+        tk.Label(
+            style_bar, text="Graph style:", bg=CARD, fg=TEXT, font=FONT_BOLD
+        ).pack(side="left")
+
+        ttk.Radiobutton(
+            style_bar, text="Dots", value="Dots",
+            variable=self.graph_style, command=self.apply_graph_style,
+        ).pack(side="left", padx=(10, 4))
+
+        ttk.Radiobutton(
+            style_bar, text="Line", value="Line",
+            variable=self.graph_style, command=self.apply_graph_style,
+        ).pack(side="left", padx=4)
+
         self.figure = Figure(
             figsize=(10, 4.5),
             dpi=100,
             constrained_layout=True
         )
 
-        self.ax = self.figure.add_subplot(111)
+        self.ax = self.figure.add_subplot(111)     # LEFT  Y axis
+        self.ax2 = self.ax.twinx()                 # RIGHT Y axis
 
-        self.ax.set_title("Live readings")
+        self.ax.set_title(
+            "Live readings", fontsize=12, fontweight="bold", color=HEADER
+        )
         self.ax.set_xlabel("Time (ms)")
-        self.ax.set_ylabel("Capacitance (pF)")
-        self.ax.grid(True, color="#d5dde8", linestyle="--", linewidth=0.7)
-        self.ax.set_title("Live readings", fontsize=12, fontweight="bold", color=HEADER)
 
-        for spine in self.ax.spines.values():
+        self.ax.grid(True, color="#d5dde8", linestyle="--", linewidth=0.7)
+
+        for spine in list(self.ax.spines.values()) + list(self.ax2.spines.values()):
             spine.set_color(BORDER)
 
+        self.ax.tick_params(axis="y", colors=CS_COLOR)
+        self.ax2.tick_params(axis="y", colors=CP_COLOR)
+
         self.line1, = self.ax.plot(
-            [], [],
-            color="#2563eb",
-            marker="o",
-            markersize=4,
-            linewidth=1.3,
-            label="Cs"
+            [], [], color=CS_COLOR, marker="o",
+            markersize=4, linewidth=1.3, label="Parameter 1"
         )
 
-        self.line2, = self.ax.plot(
-            [], [],
-            color="#ef4444",
-            marker="o",
-            markersize=3,
-            linewidth=4,
-            alpha=0.35,
-            label="Cp"
+        self.line2, = self.ax2.plot(
+            [], [], color=CP_COLOR, marker="o",
+            markersize=4, linewidth=1.3, label="Parameter 2"
         )
 
-        self.ax.legend(loc="best")
-
+        # real numbers on every axis, never a "+1.1e2" offset
         self.ax.xaxis.set_major_formatter(ScalarFormatter(useOffset=False))
         self.ax.yaxis.set_major_formatter(ScalarFormatter(useOffset=False))
+        self.ax2.yaxis.set_major_formatter(ScalarFormatter(useOffset=False))
+
+        self.apply_graph_labels()
 
         self.canvas = FigureCanvasTkAgg(self.figure, master=graph_frame)
 
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
 
-        # HOVER TOOLTIP
+        # HOVER TOOLTIP (on the top axis so no line hides it)
 
-        self.hover = self.ax.annotate(
+        self.hover = self.ax2.annotate(
             "",
             xy=(0, 0),
             xytext=(18, 18),
@@ -543,6 +669,84 @@ class HiokiApp:
 
         self.canvas.mpl_connect("motion_notify_event", self.on_hover)
         self.canvas.mpl_connect("button_press_event", self.on_hover)
+
+    # ========================================================
+    # TABLE HEADINGS
+    # ========================================================
+
+    def update_table_headings(self):
+
+        for k in range(4):
+
+            name = self.run_names[k]
+
+            if name == "OFF":
+                text = f"P{k + 1}: OFF"
+            else:
+                text = f"P{k + 1}: {label_of(name)}"
+
+            self.readings_tree.heading(f"p{k + 1}", text=text)
+
+    # ========================================================
+    # GRAPH LABELS / STYLE / SELECTION
+    # ========================================================
+
+    def apply_graph_labels(self):
+        """Axis names, legend and colours follow the two chosen parameters."""
+        a, b = self.graph_slots
+
+        name_a = self.run_names[a]
+        name_b = self.run_names[b]
+
+        self.ax.set_ylabel(label_of(name_a), color=CS_COLOR)
+        self.ax2.set_ylabel(label_of(name_b), color=CP_COLOR)
+
+        self.line1.set_label(name_a)
+        self.line2.set_label(name_b)
+
+        self.update_legend()
+
+    def update_legend(self):
+        """One legend showing both lines."""
+        self.ax2.legend(handles=[self.line1, self.line2], loc="best")
+
+    def apply_graph_style(self):
+        """Dots = dots + line (current look). Line = straight line only."""
+        if self.graph_style.get() == "Dots":
+            for line in (self.line1, self.line2):
+                line.set_marker("o")
+                line.set_markersize(4)
+                line.set_linewidth(1.3)
+        else:
+            for line in (self.line1, self.line2):
+                line.set_marker("None")
+                line.set_linewidth(1.8)
+
+        self.canvas.draw_idle()
+
+    def graph_selection_changed(self, event=None):
+        """User picked other parameters for the left / right axis."""
+        a = GRAPH_CHOICES.index(self.graph_left_var.get())
+        b = GRAPH_CHOICES.index(self.graph_right_var.get())
+
+        names = [box.get() for box in self.parameter_boxes]
+
+        problem = self.graph_problem(names, a, b)
+
+        if problem:
+            messagebox.showwarning("Graph parameters", problem)
+
+            # put the old choice back
+            self.graph_left_var.set(GRAPH_CHOICES[self.graph_slots[0]])
+            self.graph_right_var.set(GRAPH_CHOICES[self.graph_slots[1]])
+            return
+
+        self.graph_slots = (a, b)
+
+        self.hover.set_visible(False)
+
+        self.apply_graph_labels()
+        self.update_graph(reschedule=False)
 
     # ========================================================
     # CONNECTION BADGE (green = connected, red = disconnected)
@@ -578,7 +782,7 @@ class HiokiApp:
     def on_hover(self, event):
 
         if (
-            event.inaxes != self.ax
+            event.inaxes not in (self.ax, self.ax2)
             or event.x is None
             or not self.time_data
         ):
@@ -589,16 +793,29 @@ class HiokiApp:
 
             return
 
+        a, b = self.graph_slots
+
+        name_a = self.run_names[a]
+        name_b = self.run_names[b]
+
+        scale_a = unit_of(name_a)[1]
+        scale_b = unit_of(name_b)[1]
+
         x = np.array(self.time_data, dtype=float)
 
-        y1 = np.array(self.value1_data, dtype=float) * 1e12
-        y2 = np.array(self.value2_data, dtype=float) * 1e12
+        y1 = np.array(self.slot_data[a], dtype=float) * scale_a
+        y2 = np.array(self.slot_data[b], dtype=float) * scale_b
 
+        # left value measured on the LEFT axis, right value on the RIGHT axis
         p1 = self.ax.transData.transform(np.column_stack((x, y1)))
-        p2 = self.ax.transData.transform(np.column_stack((x, y2)))
+        p2 = self.ax2.transData.transform(np.column_stack((x, y2)))
 
         d1 = np.hypot(p1[:, 0] - event.x, p1[:, 1] - event.y)
         d2 = np.hypot(p2[:, 0] - event.x, p2[:, 1] - event.y)
+
+        # missing readings (NaN) can never be the nearest point
+        d1 = np.where(np.isnan(d1), np.inf, d1)
+        d2 = np.where(np.isnan(d2), np.inf, d2)
 
         i1 = int(np.argmin(d1))
         i2 = int(np.argmin(d2))
@@ -606,13 +823,13 @@ class HiokiApp:
         if d1[i1] <= d2[i2]:
             i = i1
             dist = d1[i1]
-            y_anchor = y1[i]
+            pixel = p1[i]
         else:
             i = i2
             dist = d2[i2]
-            y_anchor = y2[i]
+            pixel = p2[i]
 
-        if dist > HOVER_PIXELS:
+        if not np.isfinite(dist) or dist > HOVER_PIXELS:
 
             if self.hover.get_visible():
                 self.hover.set_visible(False)
@@ -628,14 +845,22 @@ class HiokiApp:
             else "-- (first reading)"
         )
 
-        self.hover.xy = (x[i], y_anchor)
+        def fmt(value, name):
+            if np.isnan(value):
+                return "--"
+            unit = unit_of(name)[0]
+            return f"{value:.6g} {unit}".strip()
+
+        # the tooltip lives on the right axis, so convert the point to its coordinates
+        anchor = self.ax2.transData.inverted().transform(pixel)
+        self.hover.xy = (anchor[0], anchor[1])
 
         self.hover.set_text(
             f"Reading #{self.no_data[i]}\n"
             f"Time = {x[i]:.3f} ms\n"
             f"Gap from previous = {gap_text}\n"
-            f"{self.names[0]} = {y1[i]:.6f} pF\n"
-            f"{self.names[1]} = {y2[i]:.6f} pF"
+            f"{name_a} = {fmt(y1[i], name_a)}\n"
+            f"{name_b} = {fmt(y2[i], name_b)}"
         )
 
         self.hover.set_visible(True)
@@ -731,6 +956,21 @@ class HiokiApp:
 
             return
 
+        # CHECK THE TWO GRAPH PARAMETERS
+
+        names = [box.get() for box in self.parameter_boxes]
+
+        a = GRAPH_CHOICES.index(self.graph_left_var.get())
+        b = GRAPH_CHOICES.index(self.graph_right_var.get())
+
+        problem = self.graph_problem(names, a, b)
+
+        if problem:
+            messagebox.showerror("Graph parameters", problem)
+            return
+
+        self.graph_slots = (a, b)
+
         self.current_measurement_interval = interval_ms / 1000.0
 
         # CLEAR OLD DATA
@@ -738,8 +978,9 @@ class HiokiApp:
         self.no_data.clear()
         self.time_data.clear()
         self.gap_data.clear()
-        self.value1_data.clear()
-        self.value2_data.clear()
+
+        for data in self.slot_data:
+            data.clear()
 
         self.actual_intervals.clear()
 
@@ -754,24 +995,24 @@ class HiokiApp:
         self.actual_rate_label.config(text="Average Rate: -- readings/sec")
         self.total_readings_label.config(text="Total Readings: 0")
 
+        self.value1_label.config(text="--")
+        self.value2_label.config(text="--")
+
         # CLEAR TABLE
 
         for item in self.readings_tree.get_children():
             self.readings_tree.delete(item)
 
-        # GRAPH NAMES AND TITLE
+        # PARAMETER NAMES FOR THIS RUN
 
-        names = [box.get() for box in self.parameter_boxes]
+        self.compute_run_setup(names)
 
-        self.names = [names[0], names[1]]
-
-        self.line1.set_label(self.names[0])
-        self.line2.set_label(self.names[1])
-
-        self.ax.legend(loc="best")
+        self.update_table_headings()
+        self.apply_graph_labels()
 
         self.ax.set_title(
-            f"Live readings — one reading every {interval_ms:g} ms"
+            f"Live readings — one reading every {interval_ms:g} ms",
+            fontsize=12, fontweight="bold", color=HEADER
         )
 
         self.hover.set_visible(False)
@@ -781,6 +1022,8 @@ class HiokiApp:
 
         self.ax.relim()
         self.ax.autoscale_view()
+        self.ax2.relim()
+        self.ax2.autoscale_view()
 
         self.canvas.draw_idle()
 
@@ -797,27 +1040,19 @@ class HiokiApp:
             )
         )
 
-        # START RECORDING
+        # START RECORDING  (every active parameter, not only the graph ones)
 
-        self.excel_headers = [
-            "No.",
-            "Time (ms)",
-            "Gap (ms)",
-            "Frequency (kHz)",
-            f"{names[0]} (pF)",
-            f"{names[1]} (pF)",
-        ]
+        self.excel_headers = (
+            ["No.", "Time (ms)", "Gap (ms)", "Frequency (kHz)"]
+            + [label_of(names[k]) for k in self.enabled_slots]
+        )
 
         self.excel_rows = []
 
-        self.recorder.start([
-            "No.",
-            "Time (ms)",
-            "Gap (ms)",
-            "Frequency (kHz)",
-            f"Value 1 ({names[0]})",
-            f"Value 2 ({names[1]})",
-        ])
+        self.recorder.start(
+            ["No.", "Time (ms)", "Gap (ms)", "Frequency (kHz)"]
+            + [f"Value {k + 1} ({names[k]})" for k in self.enabled_slots]
+        )
 
         self.live_running = True
 
@@ -960,15 +1195,14 @@ class HiokiApp:
 
                     self.save_run_file()
 
-                # REAL MEASUREMENT
+                # REAL MEASUREMENT  (a list with up to 4 values)
 
                 elif result_type == "measurement":
 
                     timestamp = result[1]
-                    value1 = result[2]
-                    value2 = result[3]
+                    values = result[2]
 
-                    self.handle_measurement(timestamp, value1, value2)
+                    self.handle_measurement(timestamp, values)
 
                 # ERROR
 
@@ -995,7 +1229,13 @@ class HiokiApp:
     # HANDLE REAL MEASUREMENT
     # ========================================================
 
-    def handle_measurement(self, timestamp, value1, value2):
+    def handle_measurement(self, timestamp, values):
+
+        # not enough numbers for the active parameters -> not a real reading
+        if self.slot_to_index:
+            needed = max(self.slot_to_index.values()) + 1
+            if len(values) < needed:
+                return
 
         # FIRST REAL READING
 
@@ -1024,6 +1264,18 @@ class HiokiApp:
 
         elapsed_ms = (timestamp - self.start_time) * 1000.0
 
+        # RAW VALUE OF EACH PARAMETER SLOT (NaN = not measured / OFF)
+
+        raw = [float("nan")] * 4
+
+        for slot, index in self.slot_to_index.items():
+            if index < len(values):
+                raw[slot] = values[index]
+
+        scaled = [
+            raw[k] * unit_of(self.run_names[k])[1] for k in range(4)
+        ]
+
         # SAVE EVERY ACCEPTED READING
 
         self.total_readings += 1
@@ -1031,40 +1283,46 @@ class HiokiApp:
         self.no_data.append(self.total_readings)
         self.time_data.append(elapsed_ms)
         self.gap_data.append(actual_gap_ms)
-        self.value1_data.append(value1)
-        self.value2_data.append(value2)
 
-        # AUTO SAVE CSV
+        for k in range(4):
+            self.slot_data[k].append(raw[k])
 
-        self.recorder.add([
-            self.total_readings,
-            round(elapsed_ms, 3),
-            round(actual_gap_ms, 3),
-            self.worker.frequency_khz,
-            value1,
-            value2,
-        ])
+        # AUTO SAVE CSV (raw instrument values)
 
-        # VALUES IN FARADS TO pF
+        self.recorder.add(
+            [
+                self.total_readings,
+                round(elapsed_ms, 3),
+                round(actual_gap_ms, 3),
+                self.worker.frequency_khz,
+            ]
+            + [raw[k] for k in self.enabled_slots]
+        )
 
-        value1_pf = value1 * 1e12
-        value2_pf = value2 * 1e12
+        # EXCEL ROW (shown units)
 
-        # EXCEL ROW
+        self.excel_rows.append(
+            [
+                self.total_readings,
+                round(elapsed_ms, 3),
+                round(actual_gap_ms, 3),
+                self.worker.frequency_khz,
+            ]
+            + [scaled[k] for k in self.enabled_slots]
+        )
 
-        self.excel_rows.append([
-            self.total_readings,
-            round(elapsed_ms, 3),
-            round(actual_gap_ms, 3),
-            self.worker.frequency_khz,
-            value1_pf,
-            value2_pf,
-        ])
+        # LIVE VALUE DISPLAY (the two parameters on the graph)
 
-        # LIVE VALUE DISPLAY
+        a, b = self.graph_slots
 
-        self.value1_label.config(text=f"Value 1: {value1_pf:.9f} pF")
-        self.value2_label.config(text=f"Value 2: {value2_pf:.9f} pF")
+        for label, slot in ((self.value1_label, a), (self.value2_label, b)):
+
+            name = self.run_names[slot]
+            unit = unit_of(name)[0]
+
+            label.config(
+                text=f"{name}: {scaled[slot]:.6g} {unit}".strip()
+            )
 
         # TIMING DISPLAY
 
@@ -1087,7 +1345,10 @@ class HiokiApp:
             text=f"Total Readings: {self.total_readings}"
         )
 
-        # RECENT READINGS
+        # RECENT READINGS (all 4 slots)
+
+        def cell(value):
+            return "--" if value != value else f"{value:.6g}"
 
         self.readings_tree.insert(
             "",
@@ -1096,8 +1357,10 @@ class HiokiApp:
                 self.total_readings,
                 f"{elapsed_ms:.3f}",
                 f"{actual_gap_ms:.3f}",
-                f"{value1_pf:.9f}",
-                f"{value2_pf:.9f}"
+                cell(scaled[0]),
+                cell(scaled[1]),
+                cell(scaled[2]),
+                cell(scaled[3]),
             ),
             tags=("odd" if self.total_readings % 2 else "even",)
         )
@@ -1118,32 +1381,38 @@ class HiokiApp:
     # UPDATE GRAPH
     # ========================================================
 
-    def update_graph(self):
+    def update_graph(self, reschedule=True):
 
         if len(self.time_data) > 0:
 
+            a, b = self.graph_slots
+
+            scale_a = unit_of(self.run_names[a])[1]
+            scale_b = unit_of(self.run_names[b])[1]
+
             x = list(self.time_data)
 
-            y1 = [value * 1e12 for value in self.value1_data]
-            y2 = [value * 1e12 for value in self.value2_data]
+            y1 = [value * scale_a for value in self.slot_data[a]]
+            y2 = [value * scale_b for value in self.slot_data[b]]
 
             self.line1.set_data(x, y1)
             self.line2.set_data(x, y2)
 
             self.ax.relim()
             self.ax.autoscale_view()
+            self.ax2.relim()
+            self.ax2.autoscale_view()
 
             self.canvas.draw_idle()
 
-        self.root.after(GRAPH_UPDATE_MS, self.update_graph)
+        if reschedule:
+            self.root.after(GRAPH_UPDATE_MS, self.update_graph)
 
     # ========================================================
     # SAVE POPUP
     # ========================================================
 
     def save_run_file(self):
-
-        # CSV
 
         path = self.recorder.finish()
 

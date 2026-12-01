@@ -717,6 +717,11 @@ class Sheet2Logic:
         self.results = []
         self.sweep_range = None
 
+        self.graph_mode = None     # None / "SWEEP" / "CONSTANT"
+        self.const_lock = None     # (frequency, compliance) of the runs on the graph
+        self.run_t0 = 0.0          # time zero of the current constant run        
+        self.restart_pending = False
+
         # ---------------- queues ----------------
         self.gui_results = queue.Queue()          # worker thread -> GUI
         self.hioki_measurements = queue.Queue()   # Hioki worker -> sweep thread
@@ -781,6 +786,12 @@ class Sheet2Logic:
         except ValueError:
             messagebox.showerror("Invalid Frequency", "Enter a valid frequency in kHz.")
             return
+        if self.running_sweep:
+            messagebox.showwarning(
+                "Run in progress",
+                "Stop the current run first, then set the new frequency.\n"
+                "The old graph is cleared automatically when the frequency changes.")
+            return
 
         other = busy_other("Hioki", PAGE_OWNER)
         if other:
@@ -808,9 +819,97 @@ class Sheet2Logic:
     # CONSTANT VOLTAGE
     # ========================================================
 
+    def clear_constant_graph_if_frequency_changed(self, frequency):
+        if (self.runs and self.graph_mode == "CONSTANT" and self.const_lock
+                and abs(self.const_lock[0] - frequency) > 1e-9):
+            self.remove_all_runs()
+            self.live_var.set("V = ---     Cs = ---     Cp = ---")
+            self.point_status_var.set("Readings: 0")
+            self.update_graph()
+            self.status_var.set(
+                f"Hioki frequency = {frequency:.2f} kHz  -  old graph cleared")
+
+    def change_voltage_live(self):
+        """Voltage ON pressed during a constant run: stop this line,
+        KEEP the graph, start a new line at the new voltage."""
+        if self.restart_pending:
+            return
+
+        try:
+            voltage = float(self.constant_voltage_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid Voltage", "Enter a valid voltage in V.")
+            return
+
+        if self.runs:
+            old = self.runs[-1]["settings"].get("voltage")
+            if old is not None and math.isclose(old, voltage, abs_tol=1e-12):
+                self.status_var.set(f"Already running at {voltage:g} V")
+                return
+
+        self.restart_pending = True
+        self.status_var.set(f"Changing to {voltage:g} V: stopping the current line...")
+        self.stop_sweep()
+        self.after(100, lambda: self.restart_constant_when_stopped(0))
+
+    def restart_constant_when_stopped(self, tries):
+        if self.running_sweep or not self.gui_results.empty():
+            if tries < 300:
+                self.after(100, lambda: self.restart_constant_when_stopped(tries + 1))
+            else:
+                self.restart_pending = False
+            return
+
+        self.restart_pending = False
+        self.start_constant()
+
+
+    def set_voltage_clicked(self):
+        try:
+            voltage = float(self.constant_voltage_var.get())
+        except ValueError:
+            messagebox.showerror("Invalid Voltage", "Enter a valid voltage in V.")
+            return
+
+        if self.running_sweep:
+            if self.graph_mode == "CONSTANT":
+                self.change_voltage_live()
+            else:
+                messagebox.showwarning("Sweep Running", "Stop the sweep first.")
+            return
+
+        self.status_var.set(f"Voltage set to {voltage:g} V - press Start Constant")
+
+
+    def change_limit_live(self):
+        try:
+            compliance_ua = float(self.compliance_var.get())
+            if compliance_ua <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(
+                "Invalid Compliance",
+                "Enter a positive current compliance value in uA.")
+            return
+
+        if self.restart_pending:
+            return
+        if self.const_lock and math.isclose(self.const_lock[1], compliance_ua, rel_tol=1e-9):
+            self.status_var.set(f"Limit is already {compliance_ua:g} uA")
+            return
+
+        self.restart_pending = True
+        self.status_var.set(
+            f"Changing limit to {compliance_ua:g} uA: stopping the current line...")
+        self.stop_sweep()
+        self.after(100, lambda: self.restart_constant_when_stopped(0))
+
     def set_compliance(self):
         if self.running_sweep:
-            messagebox.showwarning("Sweep Running", "Stop the sweep first.")
+            if self.graph_mode == "CONSTANT":
+                self.change_limit_live()
+            else:
+                messagebox.showwarning("Sweep Running", "Stop the sweep first.")
             return
 
         try:
@@ -867,7 +966,10 @@ class Sheet2Logic:
 
     def set_constant_voltage(self):
         if self.running_sweep:
-            messagebox.showwarning("Sweep Running", "Stop the sweep first.")
+            if self.graph_mode == "CONSTANT":
+                self.change_voltage_live()
+            else:
+                messagebox.showwarning("Sweep Running", "Stop the sweep first.")
             return
 
         try:
@@ -1017,6 +1119,12 @@ class Sheet2Logic:
         if self.running_sweep:
             return
 
+        if self.runs and self.graph_mode == "CONSTANT":
+            messagebox.showwarning(
+                "Graph holds constant runs",
+                "Click 'Clear Graph' first, then start the sweep.")
+            return
+
         try:
             start = float(self.start_voltage_var.get())
             stop = float(self.stop_voltage_var.get())
@@ -1110,6 +1218,8 @@ class Sheet2Logic:
         self.sweep_range = (low, high)
 
         self.new_run(frequency, settings)
+        self.graph_mode = "SWEEP"
+        self.set_axes_mode("SWEEP")
 
         self.live_var.set("V = ---     Cs = ---     Cp = ---")
 
@@ -1359,6 +1469,180 @@ class Sheet2Logic:
             # both instruments are free again for the other pages
             release(["SMU", "Hioki"], PAGE_OWNER)
 
+            self.running_sweep = False
+            put(("finished",))
+
+    # ========================================================
+    # CONSTANT VOLTAGE RUN  (Cs / Cp vs time)
+    # ========================================================
+
+    def start_constant(self):
+        if self.running_sweep:
+            return
+
+        try:
+            voltage = float(self.constant_voltage_var.get())
+            frequency = float(self.frequency_var.get())
+            compliance_ua = float(self.compliance_var.get())
+            interval_ms = float(self.interval_var.get())
+            if compliance_ua <= 0:
+                raise ValueError("Compliance must be greater than 0 uA.")
+            if frequency <= 0:
+                raise ValueError("Frequency must be greater than 0 kHz.")
+            if interval_ms < 0:
+                raise ValueError("Interval cannot be negative.")
+        except ValueError as e:
+            messagebox.showerror("Invalid Constant Settings",
+                                 str(e) or "Enter valid numbers.")
+            return
+
+        lock = (frequency, compliance_ua)
+        overlay = self.const_overlay_var.get()
+        if (self.runs and self.graph_mode == "CONSTANT"
+                and (self.const_lock != lock or not overlay)):
+            self.remove_all_runs()
+            self.live_var.set("V = ---     Cs = ---     Cp = ---")
+        elif self.runs and self.graph_mode != "CONSTANT":
+            messagebox.showwarning(
+                "Graph holds a sweep",
+                "The graph holds a sweep.\n"
+                "Click 'Clear Graph' first, then start the constant run.")
+            return
+
+        ok, other = acquire(["SMU", "Hioki"], PAGE_OWNER)
+        if not ok:
+            messagebox.showwarning(
+                "Instrument in use",
+                f"An instrument is being used by the {other}.\n"
+                "Stop it there first.")
+            return
+
+        try:
+            self.recorder.start(["Point", "Time (s)", "Voltage (V)",
+                                 "Frequency (kHz)", "Cs (pF)", "Cp (pF)"])
+        except Exception as e:
+            release(["SMU", "Hioki"], PAGE_OWNER)
+            messagebox.showerror("Recorder Error", str(e))
+            return
+
+        self.graph_mode = "CONSTANT"
+        self.const_lock = lock
+        self.sweep_range = None
+        self.set_axes_mode("CONSTANT")
+        self.selected_parameter = self.parameter_var.get()
+
+        self.new_run(frequency, {"voltage": voltage}, tag=f"{voltage:g} V")
+
+        for q in (self.hioki_measurements, self.gui_results):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+        self.running_sweep = True          # blocks Clear Graph etc. while running
+        self.stop_requested = False
+        self.start_button.config(state="disabled")
+        self.const_start_button.config(state="disabled")
+        self.point_status_var.set("Readings: 0")
+        self.status_var.set(f"Starting constant {voltage:g} V at {frequency:g} kHz...")
+        self.update_graph()
+
+        self.sweep_thread = threading.Thread(
+            target=self.run_constant,
+            args=(voltage, interval_ms / 1000.0, compliance_ua, frequency),
+            daemon=True,
+        )
+        self.sweep_thread.start()
+
+    def _send(self, worker, command, timeout, what):
+        """Send a command to a worker and wait. None = user pressed Stop."""
+        result_queue = queue.Queue()
+        worker.commands.put(command + (result_queue,))
+        result = self.wait_queue(result_queue, timeout)
+        if result is None:
+            return None
+        if result[0] != "OK":
+            raise RuntimeError(f"{what}: {result[1]}")
+        return result
+
+    def run_constant(self, voltage, interval_s, compliance_ua, frequency_khz):
+        put = self.gui_results.put
+        completed = 0
+
+        try:
+            steps = (
+                (self.smu_worker,   ("prepare",),                      SMU_TIMEOUT + 2.0,   "SMU setup error"),
+                (self.hioki_worker, ("configure",),                    HIOKI_TIMEOUT + 5.0, "Hioki setup error"),
+                (self.hioki_worker, ("set_frequency", frequency_khz),  HIOKI_TIMEOUT + 2.0, "Hioki frequency error"),
+                (self.smu_worker,   ("set_compliance", compliance_ua), SMU_TIMEOUT + 2.0,   "SMU compliance error"),
+                (self.smu_worker,   ("set_voltage", voltage),          SMU_TIMEOUT + 2.0,   "SMU voltage error"),
+                (self.smu_worker,   ("output_on",),                    SMU_TIMEOUT,         "SMU output ON failed"),
+            )
+            for worker, command, timeout, what in steps:
+                if self._send(worker, command, timeout, what) is None:
+                    return
+
+            self.frequency_khz = frequency_khz
+            put(("status", f"Constant {voltage:g} V at {frequency_khz:g} kHz "
+                        f"- type a new voltage + press Voltage ON for a new line"))
+
+            self.sleep_interruptible(FIRST_POINT_SETTLE_S)
+            self.run_t0 = time.perf_counter()      # time zero of this line
+
+            point = 0
+            while not self.stop_requested:
+                point += 1
+                self.hioki_worker.commands.put(("measure_once", voltage, point))
+                m = self.wait_queue(
+                    self.hioki_measurements,
+                    HIOKI_TIMEOUT * (INVALID_RETRIES + 2) + 3.0)
+
+                if m is None:                       # Stop pressed
+                    break
+                if m[0] == "ERROR":
+                    raise RuntimeError(f"Hioki point {m[2]} error: {m[1]}")
+
+                _, v, cs_pf, cp_pf, freq = m
+                t = time.perf_counter() - self.run_t0
+                completed += 1
+
+                try:
+                    self.recorder.add([
+                        point, f"{t:.3f}", v, freq,
+                        cs_pf if is_valid_pf(cs_pf) else INVALID_TEXT,
+                        cp_pf if is_valid_pf(cp_pf) else INVALID_TEXT,
+                    ])
+                except Exception as e:
+                    print("CSV add error:", e)
+
+                put(("measurement", point, v, freq, cs_pf, cp_pf))
+                put(("points", f"Readings: {completed}   t = {t:.1f} s"))
+
+                self.sleep_interruptible(interval_s)
+
+            put(("status", f"Constant {voltage:g} V stopped: {completed} readings"))
+
+        except Exception as e:
+            print("CONSTANT RUN ERROR:", repr(e))
+            put(("status", f"Constant run error: {e}"))
+            put(("error", str(e)))
+
+        finally:
+            try:
+                off_queue = queue.Queue()
+                self.smu_worker.commands.put(("output_off", off_queue))
+                off_queue.get(timeout=3.0)
+            except Exception:
+                pass
+            try:
+                saved_path = self.recorder.finish()
+                if saved_path:
+                    put(("saved", saved_path))
+            except Exception as e:
+                print("CSV finish error:", e)
+
+            release(["SMU", "Hioki"], PAGE_OWNER)
             self.running_sweep = False
             put(("finished",))
 

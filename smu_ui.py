@@ -99,23 +99,29 @@ def apply_theme(root):
         fieldbackground=[("readonly", "#ffffff")],
         bordercolor=[("focus", ACCENT)],
     )
-
+    # radio buttons (graph style)
+    style.configure("TRadiobutton", background=CARD, foreground=TEXT, font=FONT)
+    style.map("TRadiobutton", background=[("active", CARD)])
     # big live read-outs
     style.configure(
         "Value.TLabel", background=CARD, foreground=ACCENT,
         font=("Segoe UI", 14, "bold"),
     )
 
-    # tabs
     style.configure("TNotebook", background=PAGE, borderwidth=0)
     style.configure(
-        "TNotebook.Tab", background=BTN_GREY, foreground=TEXT,
-        padding=(16, 7), font=FONT,
+        "TNotebook.Tab", background=BTN_GREY, foreground=MUTED,
+        padding=(18, 8), font=FONT, borderwidth=0,
     )
     style.map(
         "TNotebook.Tab",
-        background=[("selected", CARD)],
-        foreground=[("selected", ACCENT)],
+        # selected tab = solid blue with white bold text, others = grey
+        background=[("selected", ACCENT), ("active", BTN_GREY_HV)],
+        foreground=[("selected", "#ffffff"), ("active", TEXT)],
+        font=[("selected", FONT_BOLD)],
+        # keep every tab the same size (clam makes the selected tab bigger)
+        padding=[("selected", (18, 8))],
+        expand=[("selected", [0, 0, 0, 0])],
     )
 
     return style
@@ -130,6 +136,8 @@ class LiveVIApp(tk.Frame):
 
         self.ctrl = MeasurementController()
 
+        # "Dots" = dots + line (current look), "Line" = straight line only
+        self.graph_style = tk.StringVar(value="Dots")
         # Index (in the full lists) of the first point that is drawn
         self._plot_start = 0
         self._closing = False
@@ -351,6 +359,23 @@ class LiveVIApp(tk.Frame):
         graph_frame = ttk.LabelFrame(self, text="Graph")
         graph_frame.pack(fill="both", expand=True, padx=12, pady=(6, 12))
 
+        # ---- graph style option: Dots / Line ----
+        style_bar = tk.Frame(graph_frame, bg=CARD)
+        style_bar.pack(fill="x", padx=10, pady=(6, 0))
+
+        tk.Label(
+            style_bar, text="Graph style:", bg=CARD, fg=TEXT, font=FONT_BOLD
+        ).pack(side="left")
+
+        ttk.Radiobutton(
+            style_bar, text="Dots", value="Dots",
+            variable=self.graph_style, command=self._apply_graph_style,
+        ).pack(side="left", padx=(10, 4))
+
+        ttk.Radiobutton(
+            style_bar, text="Line", value="Line",
+            variable=self.graph_style, command=self._apply_graph_style,
+        ).pack(side="left", padx=4)
         self.fig = Figure(figsize=(10, 5.2), dpi=100, constrained_layout=True)
         self.ax = self.fig.add_subplot(111)
 
@@ -358,7 +383,7 @@ class LiveVIApp(tk.Frame):
             "Waiting for measurement data",
             fontsize=12, fontweight="bold", color=HEADER,
         )
-        self.ax.set_xlabel("Set voltage (V)")
+        self.ax.set_xlabel("Time (s)")
         self.ax.set_ylabel("Measured current (µA)")
 
         self.ax.grid(True, which="major", color=BORDER, linestyle="--", linewidth=0.7)
@@ -526,14 +551,30 @@ class LiveVIApp(tk.Frame):
             self.run_indicator.config(text=f"● RUNNING — {kind}", fg=GREEN)
         else:
             self.run_indicator.config(text="● STOPPED", fg=RED)
+            
+    def _apply_graph_style(self):
+        """Dots = dots + line (current look). Line = straight line only."""
+        if self.graph_style.get() == "Dots":
+            self.line.set_marker("o")
+            self.line.set_markersize(4)
+            self.line.set_linewidth(1.4)
+            self.latest_point.set_visible(True)
+            handles = [self.line, self.latest_point]
+        else:
+            self.line.set_marker("None")
+            self.line.set_linewidth(1.8)
+            self.latest_point.set_visible(False)      # no dots at all
+            handles = [self.line]
 
+        self.ax.legend(handles=handles, loc="best")
+        self._draw()
     # ========================================================
     # GRAPH
     # ========================================================
 
     def _draw(self):
         c = self.ctrl
-        live = c.measurement_mode == "live"
+        live = c.measurement_mode != "sweep"
 
         if live:
             # Constant voltage: X = time, Y = current OR voltage

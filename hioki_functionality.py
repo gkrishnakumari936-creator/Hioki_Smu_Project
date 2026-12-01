@@ -255,11 +255,11 @@ def _monitor_loop():                                    #continuously checks ins
                         "(switched off, cable unplugged or network lost).",
                     )
 
-            # not connected -> try to connect again
+                        # not connected -> try to connect
             try:
                 get_socket(name, ip, port, 10, connect_timeout=2, drain=False)
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[monitor] {name} {ip}:{port} connect failed: {type(e).__name__}: {e}")
 
         time.sleep(MONITOR_INTERVAL_S)
 
@@ -850,15 +850,13 @@ class HiokiWorker(threading.Thread):
 
         matches = re.findall(number_pattern, text)
 
-        if len(matches) < 2:
+        if len(matches) < 1:
             return None
 
         try:
 
-            value1 = float(matches[0])
-            value2 = float(matches[1])
-
-            return value1, value2
+            # up to 4 values: Parameter 1, 2, 3, 4
+            return [float(m) for m in matches[:4]]
 
         except ValueError:
 
@@ -913,7 +911,7 @@ class HiokiWorker(threading.Thread):
             if parsed is None:
                 continue
 
-            value1, value2 = parsed
+            values = parsed
 
             timestamp = time.perf_counter()
 
@@ -942,7 +940,7 @@ class HiokiWorker(threading.Thread):
             self.last_emit_time = timestamp
 
             self.result_queue.put(
-                ("measurement", timestamp, value1, value2)
+                ("measurement", timestamp, values)
             )
 
     # --------------------------------------------------------
