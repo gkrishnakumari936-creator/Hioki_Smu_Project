@@ -632,9 +632,9 @@ class LiveVIApp(tk.Frame):
             self.ax.set_xlim(xmin - xpad, xmax + xpad)
             self.ax.set_ylim(ymin - ypad, ymax + ypad)
 
-        self.ax.grid(True, which="major", color=BORDER, linestyle="--", linewidth=0.7)
-        self.ax.minorticks_on()
-        self.ax.grid(True, which="minor", color=BORDER, alpha=0.4, linewidth=0.4)
+        # self.ax.grid(True, which="major", color=BORDER, linestyle="--", linewidth=0.7)
+        # self.ax.minorticks_on()
+        # self.ax.grid(True, which="minor", color=BORDER, alpha=0.4, linewidth=0.4)
 
         self.canvas.draw_idle()
 

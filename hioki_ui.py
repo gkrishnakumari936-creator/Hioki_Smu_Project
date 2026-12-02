@@ -1382,18 +1382,27 @@ class HiokiApp:
     # ========================================================
 
     def update_graph(self, reschedule=True):
-
-        if len(self.time_data) > 0:
-
+        if self.time_data:
             a, b = self.graph_slots
 
             scale_a = unit_of(self.run_names[a])[1]
             scale_b = unit_of(self.run_names[b])[1]
 
-            x = list(self.time_data)
+            # Keep all readings in memory, but draw at most 2500 points.
+            x_all = np.asarray(self.time_data, dtype=float)
+            y1_all = np.asarray(self.slot_data[a], dtype=float) * scale_a
+            y2_all = np.asarray(self.slot_data[b], dtype=float) * scale_b
 
-            y1 = [value * scale_a for value in self.slot_data[a]]
-            y2 = [value * scale_b for value in self.slot_data[b]]
+            step = max(1, len(x_all) // 2500)
+            x = x_all[::step]
+            y1 = y1_all[::step]
+            y2 = y2_all[::step]
+
+            # Always include the newest reading.
+            if x[-1] != x_all[-1]:
+                x = np.append(x, x_all[-1])
+                y1 = np.append(y1, y1_all[-1])
+                y2 = np.append(y2, y2_all[-1])
 
             self.line1.set_data(x, y1)
             self.line2.set_data(x, y2)

@@ -28,7 +28,7 @@ RECONNECT_S = 3.0     # when disconnected, try to reconnect every 3 s
 
 SMU_OWNER = "SMU page"
 
-POLL_MS = 50
+POLL_MS = 25
 MAX_POINTS = 5000
 
 LIVE_INTERVAL_MS = 0          

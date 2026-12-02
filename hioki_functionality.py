@@ -297,7 +297,7 @@ IDLE_CHECK = False      # False = never auto-disconnect while the page is open
 DEFAULT_FREQUENCY_KHZ = 100.00
 DEFAULT_INTERVAL_MS = 1
 
-GRAPH_UPDATE_MS = 100
+GRAPH_UPDATE_MS = 50
 MAX_POINTS = 10000
 HOVER_PIXELS = 18
 
