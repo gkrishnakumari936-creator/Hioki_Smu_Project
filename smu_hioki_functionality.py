@@ -866,19 +866,20 @@ class Sheet2Logic:
 
     def set_voltage_clicked(self):
         try:
-            voltage = float(self.constant_voltage_var.get())
+            float(self.constant_voltage_var.get())
         except ValueError:
             messagebox.showerror("Invalid Voltage", "Enter a valid voltage in V.")
             return
 
         if self.running_sweep:
             if self.graph_mode == "CONSTANT":
-                self.change_voltage_live()
+                self.change_voltage_live()      # new line at the new voltage
             else:
                 messagebox.showwarning("Sweep Running", "Stop the sweep first.")
             return
 
-        self.status_var.set(f"Voltage set to {voltage:g} V - press Start Constant")
+        # Not running: put the voltage on the SMU right now (limit -> voltage -> output ON)
+        self.set_constant_voltage()
 
 
     def change_limit_live(self):
