@@ -27,12 +27,13 @@ _owners = {}
 
 
 INSTRUMENTS = {
-    "SMU": ("192.168.2.166", 5025),
+    "SMU": ("192.168.2.250", 5025),
     # "SMU":("169.254.5.2",5025), ------hardware ip address 
     "Hioki": ("192.168.1.2", 3500),
 }
 
 MONITOR_INTERVAL_S = 2.0
+
 _monitor_running = False
 _monitor_thread = None
 
