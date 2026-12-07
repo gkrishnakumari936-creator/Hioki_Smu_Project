@@ -821,6 +821,34 @@ def amp_text(microamps):
     return format_engineering(microamps * 1e-6, "A")
 
 
+def unit_for_limit(limit_ua):
+    """Current unit follows the Current limit you type (= the SMU range).
+    limit 1000 uA or more -> mA | 1 to 999 uA -> uA | below 1 uA -> nA
+    Returns (divisor, prefix):  shown = value_in_uA / divisor"""
+    try:
+        limit = abs(float(limit_ua))
+    except (TypeError, ValueError):
+        limit = 100.0
+
+    if limit >= 1000:
+        return 1000.0, "m"
+    if limit >= 1:
+        return 1.0, "µ"
+    return 0.001, "n"
+
+
+def fixed_amp_text(microamps, divisor, prefix, digits=6):
+    """Show the current in the unit chosen by the limit (no automatic nA/uA switch)."""
+    if microamps != microamps:
+        return "--"
+    if abs(microamps) * 1e-6 >= 9e37:
+        return "OVER"
+
+    scaled = microamps / divisor
+    decimals = 6 if abs(scaled) < 1 else max(0, digits - len(str(int(abs(scaled)))))
+    return f"{scaled:.{decimals}f} {prefix}A"
+
+
 def apply_theme(root):
 
     try:
@@ -923,6 +951,8 @@ class LiveVIApp(tk.Frame):
         # Index (in the full lists) of the first point that is drawn
         self._plot_start = 0
         self._closing = False
+        # current unit (changes with the Current limit when you press Start)
+        self.cur_div, self.cur_prefix = unit_for_limit(100)
 
         self._build_ui()
         self.after(POLL_MS, self._poll)
@@ -1217,9 +1247,13 @@ class LiveVIApp(tk.Frame):
     # BUTTON ACTIONS (UI -> controller)
     # ========================================================
 
+    def _set_current_unit(self, limit_text):
+        self.cur_div, self.cur_prefix = unit_for_limit(limit_text)
+
     def on_start_live(self):
         try:
             self.ctrl.start_live(self.live_voltage.get(), self.live_limit.get())
+            self._set_current_unit(self.live_limit.get())
         except RuntimeError as exc:
             messagebox.showinfo(
                 "Measurement running", str(exc), parent=self.winfo_toplevel()
@@ -1235,6 +1269,7 @@ class LiveVIApp(tk.Frame):
                 self.start_v.get(), self.stop_v.get(),
                 self.sweep_limit.get(), self.sweep_type.get(),
             )
+            self._set_current_unit(self.sweep_limit.get())
         except RuntimeError as exc:
             messagebox.showinfo(
                 "Measurement running", str(exc), parent=self.winfo_toplevel()
@@ -1279,11 +1314,13 @@ class LiveVIApp(tk.Frame):
                 )
             elif name == "point":
                 self.measured_voltage_var.set(f"Voltage: {volt_text(event[1])}")
-                self.measured_current_var.set(f"Current: {amp_text(event[2])}")
+                self.measured_current_var.set(
+                    f"Current: {fixed_amp_text(event[2], self.cur_div, self.cur_prefix)}"
+                )
             elif name == "reset":
                 self.hover.set_visible(False)
                 self.measured_voltage_var.set("Voltage: -- V")
-                self.measured_current_var.set("Current: -- µA")
+                self.measured_current_var.set(f"Current: -- {self.cur_prefix}A")
                 self.actual_interval_var.set("Actual Interval: -- ms")
                 self.actual_rate_var.set("Actual Rate: -- readings/sec")
                 self.total_readings_var.set("Total Readings: 0")
@@ -1368,8 +1405,8 @@ class LiveVIApp(tk.Frame):
                 title = "Time vs Voltage"
                 min_ypad = 0.05
             else:
-                y = list(c.i_values)
-                ylabel = "Measured current (µA)"
+                y = [v / self.cur_div for v in c.i_values]
+                ylabel = f"Measured current ({self.cur_prefix}A)"
                 title = "Time vs Current"
                 min_ypad = 0.15
 
@@ -1382,10 +1419,10 @@ class LiveVIApp(tk.Frame):
 
         else:
             # Sweep: X = the voltage that was SET, Y = measured current
-            y = list(c.i_values)
+            y = [v / self.cur_div for v in c.i_values]
             x = list(c.set_values)
             xlabel = "Set voltage (V)"
-            ylabel = "Measured current (µA)"
+            ylabel = f"Measured current ({self.cur_prefix}A)"
             title = "I–V curve"
             min_ypad = 0.15
             self._plot_start = 0
@@ -1474,14 +1511,14 @@ class LiveVIApp(tk.Frame):
                 f"Reading #{number}\n"
                 f"Time = {c.time_values[i]:.4f} s\n"
                 f"Voltage = {volt_text(c.v_values[i])}\n"
-                f"Current = {amp_text(c.i_values[i])}"
+                f"Current = {fixed_amp_text(c.i_values[i], self.cur_div, self.cur_prefix)}"
             )
         else:
             text = (
                 f"Point {number}\n"
                 f"Set voltage = {volt_text(c.set_values[i])}\n"
                 f"Measured voltage = {volt_text(c.v_values[i])}\n"
-                f"Measured current = {amp_text(c.i_values[i])}"
+                f"Measured current = {fixed_amp_text(c.i_values[i], self.cur_div, self.cur_prefix)}"
             )
 
         self.hover.xy = (xs[best], ys[best])

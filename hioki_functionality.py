@@ -90,6 +90,9 @@ def get_users():                                                      #Get the o
     return {name: _owners.get(name) for name in INSTRUMENTS}
 
 
+def is_link_error(e):
+    return isinstance(e, OSError) and not isinstance(e, socket.timeout)
+
 # ---------------- sockets ----------------
 
 def _enable_keepalive(sock):    #To detect disconnected instruments faster and avoid keeping a dead network connection for too long.
@@ -97,12 +100,12 @@ def _enable_keepalive(sock):    #To detect disconnected instruments faster and a
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
         if hasattr(socket, "SIO_KEEPALIVE_VALS"):        # Windows
-            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 3000, 1000))
+           sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 10000, 5000))
         else:                                            # Linux / Mac
             for option, value in (
-                ("TCP_KEEPIDLE", 3),
-                ("TCP_KEEPINTVL", 1),
-                ("TCP_KEEPCNT", 3),
+                ("TCP_KEEPIDLE", 10),
+                ("TCP_KEEPINTVL", 5),
+                ("TCP_KEEPCNT", 6),
             ):
                 if hasattr(socket, option):
                     sock.setsockopt(
@@ -293,7 +296,7 @@ PORT = 3500
 
 # name used for the "who is using the instrument" rule
 OWNER = "Hioki page"
-IDLE_CHECK = False      # False = never auto-disconnect while the page is open  
+IDLE_CHECK = True     # False = never auto-disconnect while the page is open  
 
 DEFAULT_FREQUENCY_KHZ = 100.00
 DEFAULT_INTERVAL_MS = 1
@@ -498,6 +501,32 @@ class HiokiWorker(threading.Thread):
 
         self.read_buffer = b""
 
+    def link_lost(self, reason):
+        was_live = self.live_measurement
+        old_sock = self.sock
+        self.live_measurement = False
+        self.connected = False
+        self.sock = None
+        self.read_buffer = b""
+        if _shared_sockets.get("Hioki") is old_sock and old_sock is not None:
+            drop_socket("Hioki", f"Connection lost: {reason}", notify=False)
+        release("Hioki", OWNER)
+        self.result_queue.put(("connection", False, f"Connection lost: {reason}"))
+        if was_live:
+            self.result_queue.put(("live_stopped",))
+
+    def run_with_retry(self, action):
+        try:
+            return action()
+        except Exception as e:
+            if not is_link_error(e):
+                raise
+            self.link_lost(e)
+            if not self.connect():
+                raise ConnectionError(
+                    "Hioki connection was lost and could not be re-established."
+                ) from e
+            return action()
     # --------------------------------------------------------
     # CHECK CONNECTION
     # --------------------------------------------------------
@@ -657,6 +686,9 @@ class HiokiWorker(threading.Thread):
             self.result_queue.put(("reset_done",))
 
         except Exception as e:
+
+            if is_link_error(e):
+                self.link_lost(e)
 
             self.result_queue.put(
                 ("error", f"Reset/configuration failed:\n{e}")
@@ -1019,6 +1051,21 @@ class HiokiWorker(threading.Thread):
 
             now = time.monotonic()
 
+            if (
+                self.connected
+                and self.sock is not None
+                and self.sock is not _shared_sockets.get("Hioki")
+            ):
+                self.live_measurement = False
+                self.connected = False
+                self.sock = None
+                self.read_buffer = b""
+                release("Hioki", OWNER)
+                self.result_queue.put(
+                    ("connection", False, "Connection reset, reconnecting...")
+                )
+                next_connect_attempt = 0.0
+
             if not self.connected:
 
                 if now >= next_connect_attempt:
@@ -1045,7 +1092,7 @@ class HiokiWorker(threading.Thread):
                     try:
 
                         response = self.query(
-                            "*IDN?", timeout=2
+                            "*IDN?", timeout=5
                         )
 
                         if "HIOKI" not in response.upper():
@@ -1108,9 +1155,11 @@ class HiokiWorker(threading.Thread):
                                 if self.live_measurement:
                                     self.stop_live()
 
-                                self.set_frequency(frequency)
+                                def apply_frequency():
+                                    self.set_frequency(frequency)
+                                    self.query("*OPC?")
 
-                                self.query("*OPC?")
+                                self.run_with_retry(apply_frequency)
 
                             self.result_queue.put(
                                 ("frequency_set", frequency)
@@ -1140,11 +1189,13 @@ class HiokiWorker(threading.Thread):
                                 if self.live_measurement:
                                     self.stop_live()
 
-                                self.set_parameter(
-                                    parameter_no, parameter
-                                )
+                                def apply_parameter():
+                                    self.set_parameter(
+                                        parameter_no, parameter
+                                    )
+                                    self.query("*OPC?")
 
-                                self.query("*OPC?")
+                                self.run_with_retry(apply_parameter)
 
                             self.result_queue.put(
                                 ("parameter_set", parameter_no, parameter)
@@ -1180,6 +1231,9 @@ class HiokiWorker(threading.Thread):
                             self.start_live()
 
                         except Exception as e:
+
+                            if is_link_error(e):
+                                self.link_lost(e)
 
                             self.result_queue.put(
                                 ("live_start_failed", str(e))
