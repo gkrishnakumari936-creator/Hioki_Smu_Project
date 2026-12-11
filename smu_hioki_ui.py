@@ -178,7 +178,8 @@ def apply_theme(root):
 
     # radio buttons (graph style)
     style.configure("TRadiobutton", background=CARD, foreground=TEXT, font=FONT)
-    style.map("TRadiobutton", background=[("active", CARD)])
+    style.map("TRadiobutton", background=[("active", CARD)],
+              foreground=[("disabled", DISABLED_FG)])
 
     # table
     style.configure(
@@ -329,11 +330,16 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         self.clear_button.grid(row=0, column=2, padx=5, pady=5)
 
         self.overlay_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            sweep_frame,
-            text="Overlay new frequency on the same graph",
-            variable=self.overlay_var,
-        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 5))
+        overlay_bar = tk.Frame(sweep_frame, bg=CARD)
+        overlay_bar.grid(row=1, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 5))
+        ttk.Radiobutton(
+            overlay_bar, text="Overlay new frequency on the same graph",
+            value=True, variable=self.overlay_var,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            overlay_bar, text="No overlay",
+            value=False, variable=self.overlay_var,
+        ).pack(side="left", padx=(16, 0))
 
         # ---------------- constant voltage (right column, top) ----------------
         constant_frame = ttk.LabelFrame(right_col, text="Constant Voltage")
@@ -400,11 +406,16 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         self.const_clear_button.grid(row=0, column=2, padx=5, pady=5)
 
         self.const_overlay_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            const_control,
-            text="Overlay new voltage on the same graph",
-            variable=self.const_overlay_var,
-        ).grid(row=1, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 5))
+        const_overlay_bar = tk.Frame(const_control, bg=CARD)
+        const_overlay_bar.grid(row=1, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 5))
+        ttk.Radiobutton(
+            const_overlay_bar, text="Overlay new voltage on the same graph",
+            value=True, variable=self.const_overlay_var,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            const_overlay_bar, text="No overlay",
+            value=False, variable=self.const_overlay_var,
+        ).pack(side="left", padx=(16, 0))
 
         # the four boxes that get locked / unlocked (see lock_for)
         self.settings_frame = settings
@@ -532,7 +543,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
                 if isinstance(child, ttk.Combobox):
                     child.configure(state="readonly" if enabled else "disabled")
                 elif isinstance(child, (ttk.Entry, ttk.Button,
-                                        ttk.Checkbutton, ttk.Label)):
+                                        ttk.Checkbutton, ttk.Radiobutton,
+                                        ttk.Label)):
                     child.state(["!disabled"] if enabled else ["disabled"])
             except tk.TclError:
                 pass

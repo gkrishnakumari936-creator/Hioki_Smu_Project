@@ -12,10 +12,17 @@ DOWNLOADS_DIR = Path.home() / "Downloads"
 
 READINGS_DIR = DOWNLOADS_DIR / "ELMACK_Readings"
 
+# Default Excel base name (Hioki page).
+# The SMU and Combined pages pass their own name to start().
+DEFAULT_EXCEL_BASE = "Hioki readings"
+
 
 # ============================================================
 # READING RECORDER
 # ============================================================
+# The CSV is only a TEMPORARY live auto-save (so nothing is lost
+# if the program crashes). After the Excel file is saved, call
+# remove_csv(csv_path) so that ONLY the Excel file stays.
 
 class ReadingRecorder:
 
@@ -30,7 +37,12 @@ class ReadingRecorder:
     # --------------------------------------------------------
 
     @staticmethod
-    def next_path():
+    def next_path(excel_base=DEFAULT_EXCEL_BASE):
+        """
+        Next free number, looking at BOTH the temporary CSV files
+        and the saved Excel files of this page.
+        (Needed because the CSV is deleted after the Excel is saved.)
+        """
 
         # Create Downloads/ELMACK_Readings automatically
         READINGS_DIR.mkdir(
@@ -40,11 +52,7 @@ class ReadingRecorder:
 
         highest = 0
 
-        # Find existing files:
-        # reading1.csv
-        # reading2.csv
-        # reading3.csv
-        # etc.
+        # reading1.csv, reading2.csv, ...
         for f in READINGS_DIR.glob("reading*.csv"):
 
             m = re.fullmatch(
@@ -54,28 +62,41 @@ class ReadingRecorder:
             )
 
             if m:
-                highest = max(
-                    highest,
-                    int(m.group(1))
-                )
+                highest = max(highest, int(m.group(1)))
 
-        # Return next filename
+        # <excel_base> 1.xlsx, <excel_base> 2.xlsx, ...
+        pattern = re.compile(
+            rf"{re.escape(excel_base)}\s+(\d+)\.xlsx",
+            re.IGNORECASE
+        )
+
+        for f in READINGS_DIR.glob("*.xlsx"):
+
+            m = pattern.fullmatch(f.name)
+
+            if m:
+                highest = max(highest, int(m.group(1)))
+
         return READINGS_DIR / f"reading{highest + 1}.csv"
 
     # --------------------------------------------------------
     # Start recording
     # --------------------------------------------------------
 
-    def start(self, header):
+    def start(self, header, excel_base=DEFAULT_EXCEL_BASE):
         """
-        Start a new CSV recording.
+        Start a new temporary CSV recording.
+
+        excel_base: Excel name used by this page, for example
+            "Hioki readings", "SMU readings", "Combined readings".
+            It must be the same name that save_excel() uses.
         """
 
         # Close previous file if any
         self.close()
 
         # Get next file path
-        self.path = self.next_path()
+        self.path = self.next_path(excel_base)
 
         # Reset count
         self.count = 0
@@ -103,7 +124,7 @@ class ReadingRecorder:
 
     def add(self, row):
         """
-        Write one reading immediately to the CSV file.
+        Write one reading immediately to the temporary CSV file.
         """
 
         # Recording not started
@@ -126,7 +147,7 @@ class ReadingRecorder:
         """
         Finish the recording and close the file.
 
-        Returns the saved file Path.
+        Returns the temporary CSV Path (give it to save_excel()).
 
         Returns None if there were no readings.
         """
@@ -171,17 +192,36 @@ class ReadingRecorder:
 
 
 # ============================================================
-# SAVED FILE POPUP
+# REMOVE THE TEMPORARY CSV
 # ============================================================
 
-def show_saved_popup(parent, path):
+def remove_csv(path):
     """
-    Show a popup after the CSV file has been saved.
+    Delete the temporary CSV after the Excel file is saved,
+    so only the Excel file is left in the folder.
     """
 
+    try:
+        Path(path).unlink(missing_ok=True)
+
+    except Exception:
+        pass
+
+
+# ============================================================
+# SAVED FILE POPUP (Excel only)
+# ============================================================
+
+def show_saved_popup(parent, saved_path):
+
+    saved_path = Path(saved_path)
+
+    kind = "Excel" if saved_path.suffix.lower() == ".xlsx" else "CSV"
+
     messagebox.showinfo(
-        "File Saved",
-        f"Reading data saved successfully.\n\n"
-        f"Location:\n{path}",
+        "Saved",
+        f"Data saved successfully:\n\n"
+        f"{kind}: {saved_path.name}\n\n"
+        f"Location:\n{saved_path.parent}",
         parent=parent
     )
