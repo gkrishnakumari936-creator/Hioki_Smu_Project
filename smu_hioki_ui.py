@@ -38,7 +38,6 @@ MUTED      = "#6b7c93"
 HEADER     = "#2c4a6e"   # top title bar + section titles
 HEADER_TXT = "#ffffff"
 
-GRAPH_FADE_WINDOW_S = 5.0
 
 BLUE,  BLUE_HV  = "#3b7dd8", "#2f68b8"
 GREEN, GREEN_HV = "#3d9b6e", "#318058"
@@ -53,12 +52,12 @@ FONT_BOLD = ("Segoe UI", 10, "bold")
 
 
 # ------------------------------------------------------------
-# ENGINEERING UNITS (same style as the Hioki screen)
-# smu_hioki_functionality gives Cs / Cp in pF. They are converted
-# only for DISPLAY here:  graph + table in nF, text with auto prefix.
+# DISPLAY UNITS
+# smu_hioki_functionality gives Cs / Cp in pF. Keep that unit on
+# the status line, graph, hover readout, and results table.
 # ------------------------------------------------------------
-PF_TO_NF = 1e-3          # pF -> nF
-CAP_UNIT = "nF"
+CAP_UNIT = "pF"
+GRAPH_FADE_WINDOW_S = 5.0
 
 _PREFIX = {-15: "f", -12: "p", -9: "n", -6: "µ", -3: "m", 0: "", 3: "k", 6: "M", 9: "G"}
 
@@ -87,18 +86,18 @@ def format_engineering(raw, unit="F", digits=6):
 
 
 def cap_text(pf_value):
-    """pF value (from the functionality file) -> engineering text."""
-    return format_engineering(pf_value * 1e-12, "F")
+    """Format the instrument's capacitance reading in pF."""
+    return f"{pf_value:.4f} pF"
 
 
-def to_nf(values):
-    """list of pF values (NaN / junk kept as they are) -> nF for plotting."""
-    return [v * PF_TO_NF if is_valid_pf(v) else v for v in values]
+def to_pf(values):
+    """Keep pF readings unchanged for plotting."""
+    return [v if is_valid_pf(v) else v for v in values]
 
 
-def nf_tick(value, _pos=None):
-    """Y-axis tick label in the instrument style: -594.663 nF."""
-    return format_engineering(value * 1e-9, "F")
+def pf_tick(value, _pos=None):
+    """Show graph ticks in pF with the instrument's four decimals."""
+    return f"{value:.4f}"
 
 
 def apply_theme(root):
@@ -441,7 +440,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         const_overlay_bar = tk.Frame(const_control, bg=CARD)
         const_overlay_bar.grid(row=1, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 5))
         ttk.Radiobutton(
-            const_overlay_bar, text="Overlay new voltage on the same graph",
+            const_overlay_bar, text="Overlay new frequency on the same graph",
             value=True, variable=self.const_overlay_var,
         ).pack(side="left")
         ttk.Radiobutton(
@@ -481,7 +480,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         graph_frame = ttk.LabelFrame(self, text="Cs / Cp vs Voltage")
         graph_frame.pack(fill="both", expand=True, padx=12, pady=6)
 
-        # ---- graph style: Dots (dots + line) / Line (straight line only) ----
+        # ---- graph style: Dots (markers + connecting line) or Line only ----
         self.graph_style = tk.StringVar(value="Dots")
 
         style_bar = tk.Frame(graph_frame, bg=CARD)
@@ -520,10 +519,10 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         for spine in list(self.ax.spines.values()) + list(self.ax2.spines.values()):
             spine.set_color(BORDER)
 
-        # many ticks, written like the instrument: -594.663 nF
+        # Show pF ticks to match the instrument and the results table.
         for axis in (self.ax, self.ax2):
             axis.yaxis.set_major_locator(MaxNLocator(nbins=14))
-            axis.yaxis.set_major_formatter(FuncFormatter(nf_tick))
+            axis.yaxis.set_major_formatter(FuncFormatter(pf_tick))
 
         # The Cs / Cp lines are created per sweep in new_run(), so every
         # frequency gets its own pair of lines on this same graph.
@@ -626,6 +625,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         run = {
             "freq": float(frequency_khz),
             "settings": settings,
+            "time_origin": None,
             "voltages": [],
             "cs": [],
             "cp": [],
@@ -646,15 +646,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         return "o" if self.graph_style.get() == "Dots" else "None"
 
     def apply_graph_style(self):
-        """Switch every Cs / Cp curve on the graph between Dots and Line."""
-        dots = self.graph_style.get() == "Dots"
-        for run in self.runs:
-            run["cs_line"].set_marker("None")
-            run["cp_line"].set_marker("None")
-            run["cs_points"].set_visible(dots and run["cs_line"].get_visible())
-            run["cp_points"].set_visible(dots and run["cp_line"].get_visible())
-
-        self.canvas.draw_idle()
+        """Redraw data as dots with connecting lines, or lines only."""
+        self.update_graph()
 
     def set_axes_mode(self, mode):
         """X axis = time for constant runs, voltage for sweeps."""
@@ -713,8 +706,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         best, best_dist = None, None
         for r_index, run in enumerate(self.runs):
             for key, axis, visible in (
-                ("cs", self.ax,  run["cs_line"].get_visible()),
-                ("cp", self.ax2, run["cp_line"].get_visible()),
+                ("cs", self.ax,  run["cs_line"].get_visible() or run["cs_points"].get_visible()),
+                ("cp", self.ax2, run["cp_line"].get_visible() or run["cp_points"].get_visible()),
             ):
                 if not visible:
                     continue
@@ -722,7 +715,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
                     c = run[key][i]
                     if not is_valid_pf(c):
                         continue
-                    px, py = axis.transData.transform((run["voltages"][i], c * PF_TO_NF))
+                    px, py = axis.transData.transform((run["voltages"][i], c))
                     dist = (px - event.x) ** 2 + (py - event.y) ** 2
                     if best_dist is None or dist < best_dist:
                         best_dist = dist
@@ -816,7 +809,11 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             if not isinstance(ipaddress.ip_address(hioki_ip), ipaddress.IPv4Address):
                 raise ValueError
         except ValueError:
-            messagebox.showerror("Invalid IP address", "Enter valid IPv4 addresses for both instruments.", parent=self)
+            messagebox.showwarning(
+                "Check instrument IP addresses",
+                "Enter a valid IPv4 address for both the SMU and Hioki.",
+                parent=self,
+            )
             return
         self.smu_worker.ip = smu_ip
         self.hioki_worker.ip = hioki_ip
@@ -853,7 +850,14 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             )
             self.hioki_disconnect_button.config(state="disabled")
             failures = [result[1] for result in results if result[0] != "OK"]
-            self.status_var.set("Could not connect both instruments: " + "; ".join(failures))
+            failure_text = "; ".join(failures)
+            self.status_var.set("Could not connect both instruments: " + failure_text)
+            messagebox.showwarning(
+                "Instrument connection failed",
+                "Check the entered IP addresses, network connection, and instrument LAN settings.\n\n"
+                + failure_text,
+                parent=self,
+            )
 
     def disconnect_hioki(self):
         if self.running_sweep or getattr(self, "constant_running", False):
@@ -896,9 +900,16 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         cp_ok = is_valid_pf(cp_pf)
 
         # NaN = gap in the graph (never a 1e34 spike)
-        # X = time since Start Constant (constant run) or the voltage (sweep)
-        x = (time.perf_counter() - self.run_t0) if self.graph_mode == "CONSTANT" \
-            else float(voltage)
+        # Give each overlaid constant run its own zero so runs share a time
+        # origin instead of being pushed one after another along the X axis.
+        if self.graph_mode == "CONSTANT":
+            run = self.runs[-1]
+            now = time.perf_counter()
+            if run["time_origin"] is None:
+                run["time_origin"] = now
+            x = now - run["time_origin"]
+        else:
+            x = float(voltage)
         self.voltages.append(x)
         self.cs_values.append(cs_pf if cs_ok else float("nan"))
         self.cp_values.append(cp_pf if cp_ok else float("nan"))
@@ -910,8 +921,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
                 point,
                 f"{voltage:.9g}",
                 f"{frequency:.6g}",
-                f"{cs_pf * PF_TO_NF:.6g}" if cs_ok else INVALID_TEXT,
-                f"{cp_pf * PF_TO_NF:.6g}" if cp_ok else INVALID_TEXT,
+                f"{cs_pf:.4f}" if cs_ok else INVALID_TEXT,
+                f"{cp_pf:.4f}" if cp_ok else INVALID_TEXT,
             ),
             tags=("odd" if len(self.tree.get_children()) % 2 else "even",),
         )
@@ -958,23 +969,20 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         cs_shown, cp_shown, all_x_shown = [], [], []
         for run in self.runs:
             x_all = run["voltages"]
-            cs_all = to_nf(run["cs"])
-            cp_all = to_nf(run["cp"])
+            cs_all = to_pf(run["cs"])
+            cp_all = to_pf(run["cp"])
 
+            indices = list(range(len(x_all)))
             if self.graph_mode == "CONSTANT" and x_all:
                 newest = x_all[-1]
-                cutoff = max(0.0, newest - GRAPH_FADE_WINDOW_S)
-                indices = [i for i, value in enumerate(x_all) if value >= cutoff]
+                fade_start = max(0.0, newest - GRAPH_FADE_WINDOW_S)
                 alphas = [
-                    max(0.06, min(1.0, (x_all[i] - cutoff) / GRAPH_FADE_WINDOW_S))
+                    max(0.12, min(1.0,
+                                  (x_all[i] - fade_start) / GRAPH_FADE_WINDOW_S))
                     for i in indices
                 ]
             else:
-                indices = list(range(len(x_all)))
-                alphas = [
-                    1.0 if len(indices) < 2 else 0.06 + 0.94 * i / (len(indices) - 1)
-                    for i in range(len(indices))
-                ]
+                alphas = [1.0] * len(indices)
 
             run["display_indices"] = indices
             x = [x_all[i] for i in indices]
@@ -983,6 +991,11 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
             run["cs_line"].set_data(x, cs_y)
             run["cp_line"].set_data(x, cp_y)
+            # Keep the connecting line visible in both styles. Dots mode adds
+            # the point markers; Line mode hides only those markers.
+            line_alpha = 0.45 if self.graph_mode == "CONSTANT" else 1.0
+            run["cs_line"].set_alpha(line_alpha)
+            run["cp_line"].set_alpha(line_alpha)
             run["cs_line"].set_visible(show_cs)
             run["cp_line"].set_visible(show_cp)
             run["cs_points"].set_offsets(

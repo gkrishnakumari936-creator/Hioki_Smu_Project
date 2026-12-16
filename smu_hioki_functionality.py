@@ -1121,13 +1121,21 @@ class Sheet2Logic:
             return [sign * (10 ** (log_start + i * step)) for i in range(points)]
 
         if sweep_type == "DOUBLE LINEAR":
-            half = points // 2
-            if half < 1:
-                return [start, stop][:points]
+            # One complete triangular sweep: start -> stop -> start.
+            # Keep the requested total point count, counting the turn-around
+            # voltage only once.
+            if points < 3:
+                return self.create_voltage_points(start, stop, points, "LINEAR")
 
-            first = self.create_voltage_points(start, 0.0, half + 1, "LINEAR")
-            second = self.create_voltage_points(0.0, stop, points - half, "LINEAR")
-            return first[:-1] + second
+            forward_count = (points + 1) // 2
+            backward_count = points - forward_count
+            forward = self.create_voltage_points(
+                start, stop, forward_count, "LINEAR")
+            backward = [
+                stop + (start - stop) * i / backward_count
+                for i in range(1, backward_count + 1)
+            ]
+            return forward + backward
 
         if sweep_type == "DOUBLE LOG":
             if start == 0 or stop == 0:
@@ -1519,9 +1527,11 @@ class Sheet2Logic:
 
         try:
             voltage = float(self.constant_voltage_var.get())
-            frequency = float(self.frequency_var.get())
+            frequency = float(self.const_frequency_var.get())
             compliance_ua = float(self.compliance_var.get())
-            interval_ms = float(self.interval_var.get())
+            # Constant Control has its own interval field; the shared interval
+            # belongs to the voltage sweep controls.
+            interval_ms = float(self.const_interval_var.get())
             if compliance_ua <= 0:
                 raise ValueError("Compliance must be greater than 0 uA.")
             if frequency <= 0:
@@ -1534,18 +1544,42 @@ class Sheet2Logic:
             return
 
         lock = (frequency, compliance_ua)
-        overlay = self.const_overlay_var.get()
-        if (self.runs and self.graph_mode == "CONSTANT"
-                and (self.const_lock != lock or not overlay)):
-            self.remove_all_runs()
-            self.live_var.set("V = ---     Cs = ---     Cp = ---")
-        elif self.runs and self.graph_mode != "CONSTANT":
+        if self.runs and self.graph_mode != "CONSTANT":
             messagebox.showwarning(
                 "Graph holds a sweep",
                 "The graph holds a sweep.\n"
                 "Click 'Clear Graph' first, then start the constant run.",
                 parent=self.winfo_toplevel())
             return
+
+        # Constant Control overlays only when frequency is the sole setting
+        # changed. Voltage, compliance, or sampling interval changes start a
+        # fresh graph so lines with different conditions are not mixed.
+        if self.runs and self.graph_mode == "CONSTANT":
+            previous = self.runs[-1]
+            previous_settings = previous.get("settings", {})
+            previous_frequency = float(previous.get("freq", frequency))
+            previous_voltage = previous_settings.get("voltage")
+            previous_compliance = previous_settings.get("compliance_ua")
+            previous_interval = previous_settings.get("interval_ms")
+            frequency_changed = not math.isclose(
+                previous_frequency, frequency, rel_tol=1e-9, abs_tol=1e-9)
+            same_other_settings = (
+                previous_voltage is not None
+                and math.isclose(float(previous_voltage), voltage, rel_tol=1e-9, abs_tol=1e-9)
+                and previous_compliance is not None
+                and math.isclose(float(previous_compliance), compliance_ua, rel_tol=1e-9, abs_tol=1e-9)
+                and previous_interval is not None
+                and math.isclose(float(previous_interval), interval_ms, rel_tol=1e-9, abs_tol=1e-9)
+            )
+            should_overlay = (
+                self.const_overlay_var.get()
+                and frequency_changed
+                and same_other_settings
+            )
+            if not should_overlay:
+                self.remove_all_runs()
+                self.live_var.set("V = ---     Cs = ---     Cp = ---")
 
         ok, other = acquire(["SMU", "Hioki"], PAGE_OWNER)
         if not ok:
@@ -1569,7 +1603,12 @@ class Sheet2Logic:
         self.set_axes_mode("CONSTANT")
         self.selected_parameter = self.parameter_var.get()
 
-        self.new_run(frequency, {"voltage": voltage}, tag=f"{voltage:g} V")
+        run_settings = {
+            "voltage": voltage,
+            "compliance_ua": compliance_ua,
+            "interval_ms": interval_ms,
+        }
+        self.new_run(frequency, run_settings, tag=f"{frequency:g} kHz")
 
         for q in (self.hioki_measurements, self.gui_results):
             while True:
@@ -1624,7 +1663,7 @@ class Sheet2Logic:
 
             self.frequency_khz = frequency_khz
             put(("status", f"Constant {voltage:g} V at {frequency_khz:g} kHz "
-                        f"- type a new voltage + press Voltage ON for a new line"))
+                        f"- a new frequency can be overlaid on the graph"))
 
             self.sleep_interruptible(FIRST_POINT_SETTLE_S)
             self.run_t0 = time.perf_counter()      # time zero of this line

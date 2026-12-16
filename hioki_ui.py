@@ -135,6 +135,13 @@ def label_of(name):
     return f"{name} ({unit})" if unit else name
 
 
+def format_shown_value(value, name):
+    """Format a value already scaled to its displayed unit."""
+    if name in ("Cs", "Cp"):
+        return f"{value:.4f} pF"
+    return format_engineering(value / unit_of(name)[1], name)
+
+
 def apply_theme(root, style):
 
     try:
@@ -373,7 +380,9 @@ class HiokiApp:
         def fmt(value, _pos=None):
             a, b = self.graph_slots
             name = self.run_names[a if side == "left" else b]
-            # the axis holds shown units (pF ...) -> back to the raw SI value
+            if name in ("Cs", "Cp"):
+                return f"{value:.4f}"
+            # Other axes retain their existing engineering-unit formatting.
             return format_engineering(value / unit_of(name)[1], name)
 
         return fmt
@@ -477,11 +486,17 @@ class HiokiApp:
             control_frame,
             text=STOP_TEXT,
             command=self.stop_live,
+            state="disabled",
             style="Red.TButton"
         )
         self.stop_button.grid(row=1, column=4, padx=5, pady=5)
-        # Live acquisition is stopped with Disconnect or by closing the page.
-        self.stop_button.grid_remove()
+
+        self.clear_graph_button = ttk.Button(
+            control_frame,
+            text="✕  Clear Graph",
+            command=self.clear_graph,
+        )
+        self.clear_graph_button.grid(row=1, column=5, padx=5, pady=5)
 
         # Connection text + status
 
@@ -913,7 +928,7 @@ class HiokiApp:
         def fmt(value, name):
             if np.isnan(value):
                 return "--"
-            return format_engineering(value / unit_of(name)[1], name)
+            return format_shown_value(value, name)
 
         # the tooltip lives on the right axis, so convert the point to its coordinates
         anchor = self.ax2.transData.inverted().transform(pixel)
@@ -966,6 +981,11 @@ class HiokiApp:
                 raise ValueError
         except ValueError:
             self.status_label.config(text="Status: Enter a valid Hioki IPv4 address.")
+            messagebox.showwarning(
+                "Check Hioki IP address",
+                "Enter a valid IPv4 address for the Hioki instrument.",
+                parent=self.winfo_toplevel(),
+            )
             return
         self.worker.ip_address = ip
         self.connect_button.config(state="disabled")
@@ -975,6 +995,8 @@ class HiokiApp:
     def disconnect_instrument(self):
         if self.live_running:
             self.stop_live()
+        self.disconnect_button.config(state="disabled")
+        self.status_label.config(text="Status: Disconnecting from Hioki...")
         self.worker.command_queue.put(("disconnect",))
 
     # ========================================================
@@ -1164,6 +1186,27 @@ class HiokiApp:
         for box in self.parameter_boxes:
             box.config(state="disabled" if live else "readonly")
         self.start_button.config(state="disabled" if live else "normal")
+        self.stop_button.config(state="normal" if live else "disabled")
+
+    def clear_graph(self):
+        """Clear plotted history without stopping or erasing the saved run."""
+        self.no_data.clear()
+        self.time_data.clear()
+        self.gap_data.clear()
+        for data in self.slot_data:
+            data.clear()
+
+        self.hover.set_visible(False)
+        self.line1.set_data([], [])
+        self.line2.set_data([], [])
+        self.points1.set_offsets(np.empty((0, 2)))
+        self.points2.set_offsets(np.empty((0, 2)))
+        self.ax.set_xlim(0, 5000)
+        self.ax.relim()
+        self.ax.autoscale_view()
+        self.ax2.relim()
+        self.ax2.autoscale_view()
+        self.canvas.draw_idle()
 
     # ========================================================
     # STOP LIVE
@@ -1174,6 +1217,7 @@ class HiokiApp:
         self.worker.command_queue.put(("stop",))
 
         self.live_running = False
+        self.stop_button.config(state="disabled")
 
         self.status_label.config(
             text="Status: Stopping live measurement..."
@@ -1226,6 +1270,12 @@ class HiokiApp:
                             self.status_label.config(
                                 text="Status: " + str(message)
                             )
+                            if str(message) != "Disconnected by user":
+                                messagebox.showwarning(
+                                    "Hioki connection failed",
+                                    f"Could not connect to {self.worker.ip_address}. Check the IP address, network, and instrument LAN settings.\n\n{message}",
+                                    parent=self.winfo_toplevel(),
+                                )
 
                 # RESET COMPLETE
 
@@ -1429,9 +1479,14 @@ class HiokiApp:
         for label, slot in ((self.value1_label, a), (self.value2_label, b)):
 
             name = self.run_names[slot]
+            value_text = (
+                format_shown_value(scaled[slot], name)
+                if name in ("Cs", "Cp")
+                else format_engineering(raw[slot], name)
+            )
 
             label.config(
-                text=f"{name}: {format_engineering(raw[slot], name)}"
+                text=f"{name}: {value_text}"
             )
 
         # TIMING DISPLAY
@@ -1457,8 +1512,12 @@ class HiokiApp:
 
         # RECENT READINGS (all 4 slots)
 
-        def cell(value):
-            return "--" if value != value else f"{value:.6g}"
+        def cell(value, name):
+            if value != value:
+                return "--"
+            if name in ("Cs", "Cp"):
+                return f"{value:.4f}"
+            return f"{value:.6g}"
 
         self.readings_tree.insert(
             "",
@@ -1467,10 +1526,10 @@ class HiokiApp:
                 self.total_readings,
                 f"{elapsed_ms:.3f}",
                 f"{actual_gap_ms:.3f}",
-                cell(scaled[0]),
-                cell(scaled[1]),
-                cell(scaled[2]),
-                cell(scaled[3]),
+                cell(scaled[0], self.run_names[0]),
+                cell(scaled[1], self.run_names[1]),
+                cell(scaled[2], self.run_names[2]),
+                cell(scaled[3], self.run_names[3]),
             ),
             tags=("odd" if self.total_readings % 2 else "even",)
         )

@@ -174,6 +174,12 @@ def drop_socket(name, reason="Connection lost", notify=True):   #closes and remo
 
     if sock:
         try:
+            # Force a clean TCP close so the instrument can release its
+            # single-client LAN session before the next manual reconnect.
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             sock.close()
         except Exception:
             pass
@@ -566,33 +572,43 @@ class HiokiWorker(threading.Thread):
             acquired, other_owner = acquire("Hioki", OWNER)
             if not acquired:
                 raise RuntimeError(f"Hioki is in use by {other_owner}.")
-            # A manual reconnect must never inherit a socket cached by an
-            # earlier page/session. Close it first, then open a fresh TCP link.
-            drop_socket("Hioki", notify=False)
-            self.sock = None
-            self.read_buffer = b""
-            self.sock = get_socket("Hioki", self.ip_address, PORT, 5)
-            stage = f"Waiting for the Hioki reply to *IDN? at {self.ip_address}:{PORT}"
-            response = self.query("*IDN?")
+            last_error = None
+            for attempt in range(2):
+                try:
+                    # Never reuse an earlier page/session socket. A short
+                    # pause lets the IM3536 release its previous LAN client.
+                    drop_socket("Hioki", notify=False)
+                    self.sock = None
+                    self.read_buffer = b""
+                    time.sleep(0.25 if attempt == 0 else 0.75)
+                    self.sock = get_socket("Hioki", self.ip_address, PORT, 5)
+                    stage = f"Waiting for the Hioki reply to *IDN? at {self.ip_address}:{PORT}"
+                    response = self.query("*IDN?")
 
-            if "HIOKI" not in response.upper():
-                raise ConnectionError(
-                    "Connected, but device is not HIOKI."
-                )
+                    if "HIOKI" not in response.upper():
+                        raise ConnectionError(
+                            "Connected, but device is not HIOKI."
+                        )
 
-            # Keep instrument sounds disabled for this app session.
-            self.send_command(":BEEPer:KEY OFF")
-            self.send_command(":BEEPer:JUDGment OFF")
-            self.send_command(":JUDGment NORMal")
-            self.send_command(":COMParator OFF")
-            self.send_command(":REM")
-            self.connected = True
-
-            self.result_queue.put(
-                ("connection", True, response)
-            )
-
-            return True
+                    # Keep instrument sounds disabled for this app session.
+                    self.send_command(":BEEPer:KEY OFF")
+                    self.send_command(":BEEPer:JUDGment OFF")
+                    self.send_command(":JUDGment NORMal")
+                    self.send_command(":COMParator OFF")
+                    self.send_command(":REM")
+                    self.connected = True
+                    self.result_queue.put(("connection", True, response))
+                    return True
+                except (OSError, ConnectionError) as e:
+                    last_error = e
+                    if self.sock is not None and _shared_sockets.get("Hioki") is self.sock:
+                        drop_socket("Hioki", notify=False)
+                    self.sock = None
+                    self.read_buffer = b""
+                    if attempt == 1:
+                        raise
+            if last_error:
+                raise last_error
 
         except Exception as e:
 
