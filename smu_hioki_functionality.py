@@ -17,10 +17,10 @@ from hioki_functionality import (
 # CONNECTION SETTINGS
 # ============================================================
 
-SMU_IP = "192.168.2.250"
+SMU_IP = "192.168.1.201"
 SMU_PORT = 5025
 
-HIOKI_IP = "192.168.1.2"
+HIOKI_IP = "192.168.1.200"
 HIOKI_PORT = 3500
 
 # name used for the "who is using the instrument" rule
@@ -201,6 +201,7 @@ class SMUWorker(SocketInstrument):
 
     def __init__(self):
         super().__init__() #connects the child class to the initialization logic of the parent class.
+        self.ip = SMU_IP
         self.current_voltage = 0.0
         self.current_current = 0.0
         self.current_compliance_ua = DEFAULT_COMPLIANCE_UA
@@ -491,6 +492,7 @@ class HiokiWorker(SocketInstrument):
 
     def __init__(self, measurement_queue):
         super().__init__()
+        self.ip = HIOKI_IP
         self.measurement_queue = measurement_queue
         self.frequency_khz = DEFAULT_FREQUENCY_KHZ
 

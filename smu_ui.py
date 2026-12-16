@@ -1,4 +1,5 @@
 import math
+import ipaddress
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -248,6 +249,10 @@ class LiveVIApp(tk.Frame):
 
         connection_controls = ttk.Frame(header)
         connection_controls.pack(side="right", padx=12)
+        ttk.Label(connection_controls, text="SMU IP:").pack(side="left", padx=(4, 2))
+        self.ip_entry = ttk.Entry(connection_controls, width=15)
+        self.ip_entry.insert(0, "192.168.1.201")
+        self.ip_entry.pack(side="left", padx=3)
         self.connect_button = ttk.Button(
             connection_controls, text="Connect", command=self.connect_smu,
             style="ConnectionOff.TButton"
@@ -285,6 +290,14 @@ class LiveVIApp(tk.Frame):
         self.output_var = tk.StringVar(value="")
         self.run_indicator = tk.Label(self, text="● STOPPED", fg=RED, bg="#ffffff")
     def connect_smu(self):
+        ip = self.ip_entry.get().strip()
+        try:
+            if not isinstance(ipaddress.ip_address(ip), ipaddress.IPv4Address):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid IP address", "Enter a valid SMU IPv4 address.", parent=self)
+            return
+        self.ctrl.worker.ip_address = ip
         self.connect_button.config(state="disabled")
         self.ctrl.connect()
 

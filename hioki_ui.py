@@ -434,16 +434,21 @@ class HiokiApp:
         )
         self.set_frequency_button.grid(row=0, column=2, padx=5, pady=5)
 
+        ttk.Label(control_frame, text="Hioki IP:").grid(row=0, column=3, padx=(10, 2), pady=5)
+        self.ip_entry = ttk.Entry(control_frame, width=15)
+        self.ip_entry.insert(0, "192.168.1.200")
+        self.ip_entry.grid(row=0, column=4, padx=3, pady=5)
+
         self.connect_button = ttk.Button(
             control_frame, text="Connect", command=self.connect_instrument,
             style="ConnectionOff.TButton"
         )
-        self.connect_button.grid(row=0, column=3, padx=5, pady=5)
+        self.connect_button.grid(row=0, column=5, padx=5, pady=5)
         self.disconnect_button = ttk.Button(
             control_frame, text="Disconnect", command=self.disconnect_instrument,
             state="disabled", style="Red.TButton"
         )
-        self.disconnect_button.grid(row=0, column=4, padx=5, pady=5)
+        self.disconnect_button.grid(row=0, column=6, padx=5, pady=5)
 
         # Interval + buttons
 
@@ -475,6 +480,8 @@ class HiokiApp:
             style="Red.TButton"
         )
         self.stop_button.grid(row=1, column=4, padx=5, pady=5)
+        # Live acquisition is stopped with Disconnect or by closing the page.
+        self.stop_button.grid_remove()
 
         # Connection text + status
 
@@ -952,6 +959,15 @@ class HiokiApp:
         )
 
     def connect_instrument(self):
+        ip = self.ip_entry.get().strip()
+        try:
+            import ipaddress
+            if not isinstance(ipaddress.ip_address(ip), ipaddress.IPv4Address):
+                raise ValueError
+        except ValueError:
+            self.status_label.config(text="Status: Enter a valid Hioki IPv4 address.")
+            return
+        self.worker.ip_address = ip
         self.connect_button.config(state="disabled")
         self.worker.command_queue.put(("connect",))
         self.status_label.config(text="Status: Connecting to Hioki...")
@@ -966,6 +982,9 @@ class HiokiApp:
     # ========================================================
 
     def parameter_changed(self, parameter_no):
+
+        if self.live_running:
+            return
 
         parameter = self.parameter_boxes[parameter_no - 1].get()
 
@@ -984,7 +1003,7 @@ class HiokiApp:
     def reset(self):
 
         if self.live_running:
-            self.stop_live()
+            return
 
         self.status_label.config(text="Status: Resetting Hioki...")
 
@@ -1128,8 +1147,23 @@ class HiokiApp:
         )
 
         self.live_running = True
+        self._set_live_controls(True)
 
         self.worker.command_queue.put(("start",))
+
+    def _set_live_controls(self, live):
+        """Keep acquisition settings from stopping or reconfiguring a live run."""
+        state = "disabled" if live else "normal"
+        for widget in (
+            self.frequency_entry,
+            self.set_frequency_button,
+            self.interval_entry,
+            self.reset_button,
+        ):
+            widget.config(state=state)
+        for box in self.parameter_boxes:
+            box.config(state="disabled" if live else "readonly")
+        self.start_button.config(state="disabled" if live else "normal")
 
     # ========================================================
     # STOP LIVE
@@ -1248,6 +1282,7 @@ class HiokiApp:
                     self.recorder.finish()
 
                     self.live_running = False
+                    self._set_live_controls(False)
 
                     self.start_button.config(style="Green.TButton")
 
@@ -1260,6 +1295,7 @@ class HiokiApp:
                 elif result_type == "live_stopped":
 
                     self.live_running = False
+                    self._set_live_controls(False)
 
                     self.start_button.config(style="Green.TButton")
 
@@ -1285,6 +1321,7 @@ class HiokiApp:
                     error_message = result[1]
 
                     self.live_running = False
+                    self._set_live_controls(False)
 
                     self.start_button.config(style="Green.TButton")
 

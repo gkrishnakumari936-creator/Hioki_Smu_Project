@@ -19,7 +19,7 @@ from hioki_functionality import (
 # SETTINGS
 # ============================================================
 
-SMU_IP = "192.168.2.250"
+SMU_IP = "192.168.1.201"
  # "SMU_IP":"169.254.5.2"
 SMU_PORT = 5025
 SMU_TIMEOUT = 10.0
@@ -91,9 +91,10 @@ class SMUWorker(threading.Thread):
         self.output_on = False
         self.running = True
         self.rx_buffer = b""
+        self.ip_address = SMU_IP
 
     def _connect_socket(self):
-        self.sock = get_socket("SMU", SMU_IP, SMU_PORT, SMU_TIMEOUT)
+        self.sock = get_socket("SMU", self.ip_address, SMU_PORT, SMU_TIMEOUT)
         self.rx_buffer = b""
         self.connected = True
 
@@ -533,7 +534,7 @@ class MeasurementController:
                 if action in ("connect", "disconnect"):
                     detail = str(value)
                     if action == "connect":
-                        detail = f"Could not connect to SMU at {SMU_IP}:{SMU_PORT}: {detail}"
+                        detail = f"Could not connect to SMU at {self.worker.ip_address}:{SMU_PORT}: {detail}"
                     self._emit("connection", False, detail)
 
                 if action in ("connect", "set_limit", "set_voltage", "on", "measure"):

@@ -262,6 +262,14 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
         connection_controls = ttk.Frame(header)
         connection_controls.pack(side="right", padx=12)
+        ttk.Label(connection_controls, text="SMU IP:").pack(side="left", padx=(4, 2))
+        self.smu_ip_entry = ttk.Entry(connection_controls, width=13)
+        self.smu_ip_entry.insert(0, "192.168.1.201")
+        self.smu_ip_entry.pack(side="left", padx=3)
+        ttk.Label(connection_controls, text="Hioki IP:").pack(side="left", padx=(4, 2))
+        self.hioki_ip_entry = ttk.Entry(connection_controls, width=13)
+        self.hioki_ip_entry.insert(0, "192.168.1.200")
+        self.hioki_ip_entry.pack(side="left", padx=3)
         self.hioki_connect_button = ttk.Button(
             connection_controls, text="Connect Both", command=self.connect_hioki,
             style="ConnectionOff.TButton"
@@ -799,6 +807,19 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             pass
 
     def connect_hioki(self):
+        import ipaddress
+        smu_ip = self.smu_ip_entry.get().strip()
+        hioki_ip = self.hioki_ip_entry.get().strip()
+        try:
+            if not isinstance(ipaddress.ip_address(smu_ip), ipaddress.IPv4Address):
+                raise ValueError
+            if not isinstance(ipaddress.ip_address(hioki_ip), ipaddress.IPv4Address):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid IP address", "Enter valid IPv4 addresses for both instruments.", parent=self)
+            return
+        self.smu_worker.ip = smu_ip
+        self.hioki_worker.ip = hioki_ip
         self.hioki_connect_button.config(state="disabled")
         self.status_var.set("Connecting to SMU and Hioki...")
         self._connect_results = (queue.Queue(), queue.Queue())
