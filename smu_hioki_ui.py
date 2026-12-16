@@ -5,12 +5,13 @@ import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+import numpy as np
+from matplotlib.colors import to_rgba
 from matplotlib.figure import Figure
 from matplotlib.ticker import FormatStrFormatter, FuncFormatter, MaxNLocator
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 from auto_save import show_saved_popup
-from hioki_functionality import start_monitor, close_all
 
 from smu_hioki_functionality import (
     DEFAULT_FREQUENCY_KHZ,
@@ -36,6 +37,8 @@ TEXT       = "#2b3a4a"
 MUTED      = "#6b7c93"
 HEADER     = "#2c4a6e"   # top title bar + section titles
 HEADER_TXT = "#ffffff"
+
+GRAPH_FADE_WINDOW_S = 5.0
 
 BLUE,  BLUE_HV  = "#3b7dd8", "#2f68b8"
 GREEN, GREEN_HV = "#3d9b6e", "#318058"
@@ -141,6 +144,13 @@ def apply_theme(root):
     button("Primary.TButton", BLUE, BLUE_HV)
     button("Success.TButton", GREEN, GREEN_HV)
     button("Danger.TButton", RED, RED_HV)
+    button("ConnectionOff.TButton", RED, RED_HV)
+    button("ConnectionOn.TButton", GREEN, GREEN_HV)
+    style.map(
+        "ConnectionOn.TButton",
+        background=[("disabled", GREEN), ("pressed", GREEN_HV), ("active", GREEN_HV)],
+        foreground=[("disabled", "white")],
+    )
 
     # inputs
     style.configure(
@@ -239,6 +249,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
         # ---------------- header bar ----------------
         header = tk.Frame(self, bg=HEADER)
+        self.header = header
         header.pack(fill="x")
 
         tk.Label(
@@ -248,6 +259,19 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             font=("Segoe UI", 14, "bold"),
             padx=16, pady=10,
         ).pack(side="left")
+
+        connection_controls = ttk.Frame(header)
+        connection_controls.pack(side="right", padx=12)
+        self.hioki_connect_button = ttk.Button(
+            connection_controls, text="Connect Both", command=self.connect_hioki,
+            style="ConnectionOff.TButton"
+        )
+        self.hioki_connect_button.pack(side="left", padx=4)
+        self.hioki_disconnect_button = ttk.Button(
+            connection_controls, text="Disconnect Both", command=self.disconnect_hioki,
+            state="disabled", style="Danger.TButton"
+        )
+        self.hioki_disconnect_button.pack(side="left", padx=4)
 
         # ---------------- TOP ROW: two columns ----------------
         #   left  column : Measurement Settings  +  Sweep Control (under it)
@@ -427,7 +451,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         status_frame = ttk.LabelFrame(self, text="Status")
         status_frame.pack(fill="x", padx=12, pady=6)
 
-        self.status_var = tk.StringVar(value="Connecting...")
+        self.status_var = tk.StringVar(value="SMU and Hioki disconnected. Connect both to enable measurements.")
         ttk.Label(status_frame, textvariable=self.status_var).pack(
             side="left", padx=10, pady=5
         )
@@ -581,13 +605,15 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         # Cs = clear line on top, Cp = wide faint line underneath,
         # so both stay visible even when they overlap.
         cs_line, = self.ax.plot(           # Cs -> LEFT axis
-            [], [], color=cs_color, marker=self.current_marker(), markersize=2.5, linewidth=1.5,
+            [], [], color=cs_color, marker="None", markersize=2.5, linewidth=1.5,
             label=f"Cs  {tag}",
         )
         cp_line, = self.ax2.plot(          # Cp -> RIGHT axis
-            [], [], color=cp_color, marker=self.current_marker(), markersize=2.5, linewidth=1.5,
+            [], [], color=cp_color, marker="None", markersize=2.5, linewidth=1.5,
             label=f"Cp  {tag}",
         )
+        cs_points = self.ax.scatter([], [], s=16, color=cs_color, zorder=3)
+        cp_points = self.ax2.scatter([], [], s=16, color=cp_color, zorder=3)
 
         run = {
             "freq": float(frequency_khz),
@@ -597,6 +623,11 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             "cp": [],
             "cs_line": cs_line,
             "cp_line": cp_line,
+            "cs_points": cs_points,
+            "cp_points": cp_points,
+            "cs_color": cs_color,
+            "cp_color": cp_color,
+            "display_indices": [],
         }
         self.runs.append(run)
         self.attach_current_run(run)
@@ -608,11 +639,12 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
     def apply_graph_style(self):
         """Switch every Cs / Cp curve on the graph between Dots and Line."""
-        marker = self.current_marker()
-
+        dots = self.graph_style.get() == "Dots"
         for run in self.runs:
-            run["cs_line"].set_marker(marker)
-            run["cp_line"].set_marker(marker)
+            run["cs_line"].set_marker("None")
+            run["cp_line"].set_marker("None")
+            run["cs_points"].set_visible(dots and run["cs_line"].get_visible())
+            run["cp_points"].set_visible(dots and run["cp_line"].get_visible())
 
         self.canvas.draw_idle()
 
@@ -630,7 +662,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
     def remove_all_runs(self):
         """Remove every curve from the graph and forget all sweeps."""
         for run in self.runs:
-            for key in ("cs_line", "cp_line"):
+            for key in ("cs_line", "cp_line", "cs_points", "cp_points"):
                 try:
                     run[key].remove()
                 except Exception:
@@ -678,7 +710,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             ):
                 if not visible:
                     continue
-                for i, c in enumerate(run[key]):
+                for i in run.get("display_indices", range(len(run[key]))):
+                    c = run[key][i]
                     if not is_valid_pf(c):
                         continue
                     px, py = axis.transData.transform((run["voltages"][i], c * PF_TO_NF))
@@ -726,6 +759,20 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
                 kind = item[0]
 
+                if kind == "OK":
+                    if item[1] is None:
+                        self.hioki_connect_button.config(state="normal")
+                        self.hioki_disconnect_button.config(state="disabled")
+                        self.status_var.set("Hioki disconnected and returned to local control.")
+                    else:
+                        self.hioki_connect_button.config(state="disabled")
+                        self.hioki_disconnect_button.config(state="normal")
+                        self.status_var.set("Hioki connected and in remote control.")
+                elif kind == "ERROR":
+                    self.hioki_connect_button.config(state="normal")
+                    self.hioki_disconnect_button.config(state="disabled")
+                    self.status_var.set(f"Hioki connection failed: {item[1]}")
+
                 if kind == "measurement":
                     self.add_measurement(*item[1:])
                 elif kind == "status":
@@ -750,6 +797,73 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             self.after(GUI_POLL_MS, self.process_gui)
         except tk.TclError:
             pass
+
+    def connect_hioki(self):
+        self.hioki_connect_button.config(state="disabled")
+        self.status_var.set("Connecting to SMU and Hioki...")
+        self._connect_results = (queue.Queue(), queue.Queue())
+        self._connect_results_received = [None, None]
+        self.hioki_worker.commands.put(("connect", self._connect_results[0]))
+        self.smu_worker.commands.put(("connect", self._connect_results[1]))
+        self.after(50, self._poll_connect_both)
+
+    def _poll_connect_both(self):
+        for index, result_queue in enumerate(self._connect_results):
+            if self._connect_results_received[index] is not None:
+                continue
+            try:
+                self._connect_results_received[index] = result_queue.get_nowait()
+            except queue.Empty:
+                self.after(50, self._poll_connect_both)
+                return
+        results = self._connect_results_received
+        if all(result[0] == "OK" for result in results):
+            self.hioki_connect_button.config(
+                text="Connected", state="disabled", style="ConnectionOn.TButton"
+            )
+            self.hioki_disconnect_button.config(state="normal")
+            self.status_var.set("SMU and Hioki connected.")
+        else:
+            # Roll back a partial connection so the combined page has one state.
+            self.smu_worker.commands.put(("disconnect", queue.Queue()))
+            self.hioki_worker.commands.put(("disconnect", queue.Queue()))
+            self.hioki_connect_button.config(
+                text="Connect Both", state="normal", style="ConnectionOff.TButton"
+            )
+            self.hioki_disconnect_button.config(state="disabled")
+            failures = [result[1] for result in results if result[0] != "OK"]
+            self.status_var.set("Could not connect both instruments: " + "; ".join(failures))
+
+    def disconnect_hioki(self):
+        if self.running_sweep or getattr(self, "constant_running", False):
+            messagebox.showwarning("Measurement running", "Stop the measurement before disconnecting Hioki.", parent=self)
+            return
+        self.hioki_disconnect_button.config(state="disabled")
+        self.status_var.set("Disconnecting SMU and returning Hioki to local control...")
+        self._disconnect_results = (queue.Queue(), queue.Queue())
+        self._disconnect_results_received = [None, None]
+        self.hioki_worker.commands.put(("disconnect", self._disconnect_results[0]))
+        self.smu_worker.commands.put(("disconnect", self._disconnect_results[1]))
+        self.after(50, self._poll_disconnect_both)
+
+    def _poll_disconnect_both(self):
+        for index, result_queue in enumerate(self._disconnect_results):
+            if self._disconnect_results_received[index] is not None:
+                continue
+            try:
+                self._disconnect_results_received[index] = result_queue.get_nowait()
+            except queue.Empty:
+                self.after(50, self._poll_disconnect_both)
+                return
+        results = self._disconnect_results_received
+        self.hioki_connect_button.config(
+            text="Connect Both", state="normal", style="ConnectionOff.TButton"
+        )
+        self.hioki_disconnect_button.config(state="disabled")
+        if all(result[0] == "OK" for result in results):
+            self.status_var.set("SMU and Hioki disconnected.")
+        else:
+            self.status_var.set("Disconnect completed with an instrument error.")
 
     # ========================================================
     # ADD MEASUREMENT  (called from process_gui, main thread)
@@ -817,20 +931,75 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         parameter = self.parameter_var.get()
         show_cs = parameter in ("CS", "BOTH")
         show_cp = parameter in ("CP", "BOTH")
+        dots = self.graph_style.get() == "Dots"
 
         # ---- every sweep (frequency) gets drawn on the same graph ----
-        cs_shown, cp_shown = [], []
+        cs_shown, cp_shown, all_x_shown = [], [], []
         for run in self.runs:
-            run["cs_line"].set_data(run["voltages"], to_nf(run["cs"]))
-            run["cp_line"].set_data(run["voltages"], to_nf(run["cp"]))
+            x_all = run["voltages"]
+            cs_all = to_nf(run["cs"])
+            cp_all = to_nf(run["cp"])
+
+            if self.graph_mode == "CONSTANT" and x_all:
+                newest = x_all[-1]
+                cutoff = max(0.0, newest - GRAPH_FADE_WINDOW_S)
+                indices = [i for i, value in enumerate(x_all) if value >= cutoff]
+                alphas = [
+                    max(0.06, min(1.0, (x_all[i] - cutoff) / GRAPH_FADE_WINDOW_S))
+                    for i in indices
+                ]
+            else:
+                indices = list(range(len(x_all)))
+                alphas = [
+                    1.0 if len(indices) < 2 else 0.06 + 0.94 * i / (len(indices) - 1)
+                    for i in range(len(indices))
+                ]
+
+            run["display_indices"] = indices
+            x = [x_all[i] for i in indices]
+            cs_y = [cs_all[i] for i in indices]
+            cp_y = [cp_all[i] for i in indices]
+
+            run["cs_line"].set_data(x, cs_y)
+            run["cp_line"].set_data(x, cp_y)
             run["cs_line"].set_visible(show_cs)
             run["cp_line"].set_visible(show_cp)
+            run["cs_points"].set_offsets(
+                np.column_stack((x, cs_y)) if x else np.empty((0, 2))
+            )
+            run["cp_points"].set_offsets(
+                np.column_stack((x, cp_y)) if x else np.empty((0, 2))
+            )
+
+            cs_rgba = to_rgba(run["cs_color"])
+            cp_rgba = to_rgba(run["cp_color"])
+            run["cs_points"].set_facecolors(
+                [(*cs_rgba[:3], alpha) for alpha in alphas]
+            )
+            run["cs_points"].set_edgecolors(
+                [(*cs_rgba[:3], alpha) for alpha in alphas]
+            )
+            run["cp_points"].set_facecolors(
+                [(*cp_rgba[:3], alpha) for alpha in alphas]
+            )
+            run["cp_points"].set_edgecolors(
+                [(*cp_rgba[:3], alpha) for alpha in alphas]
+            )
+            run["cs_points"].set_visible(show_cs and dots)
+            run["cp_points"].set_visible(show_cp and dots)
 
             # Y axis: use ONLY valid readings (so 1e34 junk can never rescale it)
             if show_cs:
-                cs_shown.extend(v * PF_TO_NF for v in run["cs"] if is_valid_pf(v))
+                cs_shown.extend(
+                    cs_y[j] for j, i in enumerate(indices)
+                    if is_valid_pf(run["cs"][i])
+                )
             if show_cp:
-                cp_shown.extend(v * PF_TO_NF for v in run["cp"] if is_valid_pf(v))
+                cp_shown.extend(
+                    cp_y[j] for j, i in enumerate(indices)
+                    if is_valid_pf(run["cp"][i])
+                )
+            all_x_shown.extend(x)
 
         self.fit_axis(self.ax, cs_shown)       # left  = Cs
         self.fit_axis(self.ax2, cp_shown)      # right = Cp
@@ -838,13 +1007,12 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         self.ax2.get_yaxis().set_visible(show_cp)
 
         # ---- X axis: the whole sweep range, or the data if no sweep yet ----
-        any_points = any(run["voltages"] for run in self.runs)
+        any_points = bool(all_x_shown)
 
         if self.sweep_range:
             self.ax.set_xlim(*self.sweep_range)
         elif any_points:
-            all_x = [x for run in self.runs for x in run["voltages"]]
-            xmin, xmax = min(all_x), max(all_x)
+            xmin, xmax = min(all_x_shown), max(all_x_shown)
             if math.isclose(xmin, xmax):
                 xmin, xmax = xmin - 1.0, xmax + 1.0
             self.ax.set_xlim(xmin, xmax)
@@ -906,8 +1074,6 @@ def open_sheet2(parent):
 
 if __name__ == "__main__":
 
-    start_monitor()
-
     root = tk.Tk()
     root.title("Instrument Measurement Application")
     root.geometry("1300x900")
@@ -915,6 +1081,5 @@ if __name__ == "__main__":
     open_sheet2(root)
 
     root.mainloop()
-    close_all()
 
 

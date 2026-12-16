@@ -11,7 +11,7 @@ from openpyxl.styles import Font, Alignment
 from openpyxl.utils import get_column_letter
 
 from hioki_functionality import (
-    get_socket, drop_socket, acquire, release, busy_other, _add_event,
+    get_socket, drop_socket, acquire, release, busy_other,
 )
 
 
@@ -19,12 +19,11 @@ from hioki_functionality import (
 # SETTINGS
 # ============================================================
 
-SMU_IP = "192.168.2.166"
+SMU_IP = "192.168.2.250"
  # "SMU_IP":"169.254.5.2"
 SMU_PORT = 5025
 SMU_TIMEOUT = 10.0
 HEARTBEAT_S = 5.0     # when idle, ask the SMU "*OPC?" every 5 s to keep the link alive
-RECONNECT_S = 3.0     # when disconnected, try to reconnect every 3 s
 
 SMU_OWNER = "SMU page"
 
@@ -92,8 +91,6 @@ class SMUWorker(threading.Thread):
         self.output_on = False
         self.running = True
         self.rx_buffer = b""
-        self._last_try = 0.0            
-        self._lost_announced = False    
 
     def _connect_socket(self):
         self.sock = get_socket("SMU", SMU_IP, SMU_PORT, SMU_TIMEOUT)
@@ -101,21 +98,9 @@ class SMUWorker(threading.Thread):
         self.connected = True
 
     def _current_socket(self):
-        """Always use the shared socket. If it was replaced, notice it."""
-        sock = get_socket("SMU", SMU_IP, SMU_PORT, SMU_TIMEOUT, drain=False)
-
-        if sock is not self.sock:
-            self.sock = sock
-            self.rx_buffer = b""
-
-            if self.output_on:
-                # new connection in the middle of a run: stop for safety
-                self.output_on = False
-                raise ConnectionError(
-                    "SMU connection was re-established; the run was stopped for safety."
-                )
-
-        return sock
+        if not self.connected or self.sock is None:
+            raise ConnectionError("SMU is disconnected. Click Connect first.")
+        return self.sock
 
     def _write(self, command):
         if not self.connected:
@@ -166,30 +151,28 @@ class SMUWorker(threading.Thread):
         return response
 
     def _connect(self):   #function is to establish communication between your Python application and the Keysight B2912B SMU and prepare the instrument for use.
-        self._connect_socket()
-        other = busy_other("SMU", SMU_OWNER)
-
-        if other:
-            print(f"SMU is in use by the {other}: attached only, not reset")
+        acquired, other = acquire("SMU", SMU_OWNER)
+        if not acquired:
+            raise RuntimeError(f"SMU is in use by {other}.")
+        try:
+            self._connect_socket()
+            identity = self._request("*IDN?")
+            print("SMU ID:", identity)
+            self._write("*CLS")
+            self._write(":OUTP1 OFF")
+            self._check_error("Turning CH1 OFF during connection")
             self.output_on = False
-            return f"Connected to Keysight SMU (in use by the {other})"
-
-        identity = self._request("*IDN?")
-        print("SMU ID:", identity)
-
-        self._write("*CLS")
-        self._write(":OUTP1 OFF")
-        self._check_error("Turning CH1 OFF during connection")
-        self.output_on = False
-
-        self._write(":SOUR1:VOLT 0")
-        self._check_error("Initial voltage setting")
-
-        # Short, readable name for the status bar (e.g. "B2912B")
-        parts = [p.strip() for p in identity.split(",")]
-        model = parts[1] if len(parts) > 1 and parts[1] else identity
-
-        return f"Connected to Keysight {model}"
+            self._write(":SOUR1:VOLT 0")
+            self._check_error("Initial voltage setting")
+            parts = [p.strip() for p in identity.split(",")]
+            model = parts[1] if len(parts) > 1 and parts[1] else identity
+            return f"Connected to Keysight {model}"
+        except Exception:
+            self.connected = False
+            self.sock = None
+            drop_socket("SMU", notify=False)
+            release("SMU", SMU_OWNER)
+            raise
 
     def execute(self, action, *args):
         if action == "connect":
@@ -197,8 +180,12 @@ class SMUWorker(threading.Thread):
                 return self._connect()
             return "Already connected"
 
+        if action == "disconnect":
+            self._disconnect()
+            return "SMU disconnected"
+
         if not self.connected:
-            self._connect()
+            raise RuntimeError("SMU is disconnected. Click Connect first.")
 
         if action == "set_limit":
             limit_ua = float(args[0])
@@ -289,35 +276,30 @@ class SMUWorker(threading.Thread):
 
         raise ValueError(f"Unknown SMU command: {action}")
 
-    def _try_reconnect(self):
+    def _disconnect(self):
         try:
-            self._connect()
-            self._lost_announced = False
-            print("[SMU] reconnected")
-            return True
-        except Exception:
+            if self.connected and self.sock and not busy_other("SMU", SMU_OWNER):
+                self._write(":SOUR1:VOLT 0")
+                self._write(":OUTP1 OFF")
+        finally:
+            self.output_on = False
             self.connected = False
+            self.sock = None
             drop_socket("SMU", notify=False)
-            if not self._lost_announced:      # show the popup only once
-                self._lost_announced = True
-                _add_event(
-                    "SMU",
-                    "The instrument stopped responding "
-                    "(switched off, cable unplugged or network lost).",
-                )
-            return False
+            release("SMU", SMU_OWNER)
 
     def _heartbeat(self):
-        """Light query while idle. If it fails, reconnect."""
+        """Light query while idle and mark a failed connection disconnected."""
         try:
             self._request("*OPC?")
             return
         except Exception as exc:
-            print(f"[SMU] heartbeat failed ({type(exc).__name__}: {exc}); reconnecting")
+            print(f"[SMU] heartbeat failed ({type(exc).__name__}: {exc})")
 
         self.connected = False
+        self.sock = None
         drop_socket("SMU", notify=False)
-        self._try_reconnect()
+        release("SMU", SMU_OWNER)
     def run(self):
         last_activity = time.monotonic()
 
@@ -334,9 +316,6 @@ class SMUWorker(threading.Thread):
                     if now - last_activity > HEARTBEAT_S:
                         self._heartbeat()
                         last_activity = time.monotonic()
-                elif now - self._last_try > RECONNECT_S:   # keep retrying
-                    self._last_try = now
-                    self._try_reconnect()
                 continue
 
             last_activity = time.monotonic()
@@ -367,6 +346,7 @@ class SMUWorker(threading.Thread):
         self.running = False
         self.commands.put(None)
         self.sock = None
+        drop_socket("SMU", notify=False)
 
         self.connected = False
 
@@ -507,7 +487,6 @@ class MeasurementController:
 
         self._closing = False
 
-        self._command("connect", callback=self._connected)
 
     # ========================================================
     # EVENTS
@@ -551,12 +530,25 @@ class MeasurementController:
             else:
                 self._emit("status", f"Error: {value}")
 
+                if action in ("connect", "disconnect"):
+                    detail = str(value)
+                    if action == "connect":
+                        detail = f"Could not connect to SMU at {SMU_IP}:{SMU_PORT}: {detail}"
+                    self._emit("connection", False, detail)
+
                 if action in ("connect", "set_limit", "set_voltage", "on", "measure"):
                     self._emit("output", "CH1: CHECK")
 
     def _connected(self, result):  #Updates the GUI after the SMU connection is completed.
         self._emit("status", str(result))
         self._emit("output", "CH1: OFF")
+        self._emit("connection", True)
+
+    def connect(self):
+        self._command("connect", callback=self._connected)
+
+    def disconnect(self):
+        self._command("disconnect", callback=lambda result: self._emit("connection", False))
 
     def _wait_command(self, action, *args, allow_when_stopped=False):  #Sends a command to the SMU worker and waits until the worker returns the result
         if self.stop_event.is_set() and not allow_when_stopped:
@@ -831,8 +823,8 @@ class MeasurementController:
         except Exception as exc:
             off_error = str(exc)
 
-        # The SMU is free again for the other pages
-        release("SMU", SMU_OWNER)
+        if not self.worker.connected:
+            release("SMU", SMU_OWNER)
 
         if error_message:
             message = error_message

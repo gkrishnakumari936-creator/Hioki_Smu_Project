@@ -3,8 +3,6 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
-# The shared connections live in hioki_functionality.py
-import hioki_functionality as shared_connections
 
 # ------------------------------------------------------------
 # Paths  (put the logo inside an "images" folder next to main.py)
@@ -31,25 +29,7 @@ BLUE, BLUE_DARK = "#2563EB", "#1D4ED8"        # Hioki
 TEAL, TEAL_DARK = "#0D9488", "#0F766E"        # SMU
 PURPLE, PURPLE_DARK = "#7C3AED", "#6D28D9"    # SMU + Hioki
 
-CONNECTED_GREEN = "#1B7F3B"
-DISCONNECTED_RED = "#C0392B"
-
 FONT = "Segoe UI"
-
-# ------------------------------------------------------------
-# Connection badge shown INSIDE every page window.
-# Move it by changing these numbers:
-#   top-right    : relx=1.0, rely=0.0, x=-14, y=6,  anchor="ne"
-#   bottom-right : relx=1.0, rely=1.0, x=-14, y=-6, anchor="se"
-#   top-left     : relx=0.0, rely=0.0, x=14,  y=6,  anchor="nw"
-# ------------------------------------------------------------
-BADGE_PLACE = {"relx": 1.0, "rely": 0.0, "x": -14, "y": 6, "anchor": "ne"}
-
-# Names used in the popup messages
-INSTRUMENT_NAMES = {
-    "Hioki": "Hioki IM3536 LCR meter",
-    "SMU": "Keysight B2912B SMU",
-}
 
 
 # ============================================================
@@ -170,77 +150,16 @@ class SheetCard(tk.Frame):
 
 
 # ============================================================
-# CONNECTION STATUS TEXT
-# ============================================================
-
-def _status_text(connected, user):
-    """('● Connected', green) / ('● Disconnected', red)  (+ who uses it)."""
-    if connected:
-        text = "● Connected"
-        if user:
-            text += f"  (in use: {user})"
-        return text, CONNECTED_GREEN
-
-    return "● Disconnected", DISCONNECTED_RED
-
-
-# ============================================================
 # OPEN THE SHEETS
 # ------------------------------------------------------------
-# All three pages can be open AT THE SAME TIME. Closing one page stops
-# only that page's workers; the instrument connections stay open (they
-# are closed only when the main window closes).
-# Every page window gets a small Connected / Disconnected badge.
+# Each instrument page provides its own Connect and Disconnect controls.
 # ============================================================
 
 PAGES = {}      # page key -> {"window": Toplevel, "cleanup": function}
-BADGES = []     # [(window, badge_frame, {instrument: (dot, text)})]
-
-
-def _add_status_badge(window):
-    """Small green / red indicator for both instruments inside a page."""
-    badge = tk.Frame(
-        window, bg="white", highlightthickness=1,
-        highlightbackground=BORDER,
-    )
-
-    labels = {}
-
-    for key, name in (("Hioki", "Hioki"), ("SMU", "SMU")):
-        box = tk.Frame(badge, bg="white")
-        box.pack(side="left", padx=(8, 4), pady=3)
-
-        tk.Label(
-            box, text=name, bg="white", fg=TEXT_DARK,
-            font=(FONT, 9, "bold"),
-        ).pack(side="left")
-
-        dot = tk.Label(
-            box, text="●", bg="white", fg=DISCONNECTED_RED,
-            font=(FONT, 11, "bold"),
-        )
-        dot.pack(side="left", padx=(4, 0))
-
-        labels[key] = dot
-
-    badge.place(**BADGE_PLACE)
-    BADGES.append((window, badge, labels))
-
-
-def _popup_parent():
-    """The window the popup should appear on (the one in use)."""
-    try:
-        focused = root.focus_get()
-        if focused is not None:
-            return focused.winfo_toplevel()
-    except Exception:
-        pass
-
-    return root
 
 
 def _close_page(key):
-    """Stop the page's workers, then close its window."""
+    """Stop the page's workers and connections, then close its window."""
     page = PAGES.pop(key, None)
 
     if page is None:
@@ -256,6 +175,28 @@ def _close_page(key):
     except Exception:
         pass
 
+    try:
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+    except Exception:
+        pass
+
+
+def _back_to_main(key):
+    """Hide an instrument page while keeping its workers and connection alive."""
+    page = PAGES.get(key)
+    if page is None:
+        return
+
+    try:
+        page["window"].withdraw()
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+    except Exception:
+        pass
+
 
 def _open_page(key, title, geometry, build, cleanup, error_title):
     page = PAGES.get(key)
@@ -264,6 +205,7 @@ def _open_page(key, title, geometry, build, cleanup, error_title):
     if page is not None:
         try:
             if page["window"].winfo_exists():
+                root.withdraw()
                 page["window"].deiconify()
                 page["window"].lift()
                 page["window"].focus_force()
@@ -279,6 +221,28 @@ def _open_page(key, title, geometry, build, cleanup, error_title):
         window.title(title)
         window.geometry(geometry)
         app = build(window)
+        page_header = getattr(app, "header", None)
+        if page_header is not None:
+            children = page_header.winfo_children()
+            back_button = tk.Button(
+                page_header,
+                text="← Back",
+                command=lambda: _back_to_main(key),
+                bg=SIDEBAR_BG,
+                fg=SIDEBAR_TEXT,
+                activebackground=SIDEBAR_BG,
+                activeforeground=SIDEBAR_TEXT,
+                relief="flat",
+                borderwidth=0,
+                cursor="hand2",
+                font=(FONT, 10, "bold"),
+                padx=12,
+                pady=8,
+            )
+            if children:
+                back_button.pack(side="left", before=children[0], padx=(8, 0))
+            else:
+                back_button.pack(side="left", padx=(8, 0))
     except Exception as exc:
         try:
             window.destroy()
@@ -289,8 +253,8 @@ def _open_page(key, title, geometry, build, cleanup, error_title):
 
     PAGES[key] = {"window": window, "cleanup": lambda: cleanup(app)}
     window.protocol("WM_DELETE_WINDOW", lambda: _close_page(key))
+    root.withdraw()
 
-    _add_status_badge(window)
 
 
 def _cleanup_hioki(app):
@@ -438,96 +402,6 @@ tk.Label(
     bg=CONTENT_BG, fg=TEXT_MUTED, font=(FONT, 11), anchor="w",
 ).pack(fill="x", padx=48)
 
-# ---------------- connection status (front page) ----------------
-status_bar = tk.Frame(content, bg=CONTENT_BG)
-status_bar.pack(fill="x", padx=48, pady=(16, 0))
-
-status_labels = {}
-
-for key, text in (("Hioki", "Hioki IM3536"), ("SMU", "Keysight B2912B SMU")):
-    box = tk.Frame(status_bar, bg=CONTENT_BG)
-    box.pack(side="left", padx=(0, 36))
-
-    tk.Label(
-        box, text=text + " :", bg=CONTENT_BG, fg=TEXT_DARK,
-        font=(FONT, 11),
-    ).pack(side="left")
-
-    label = tk.Label(
-        box, text="● Disconnected", bg=CONTENT_BG, fg=DISCONNECTED_RED,
-        font=(FONT, 11, "bold"),
-    )
-    label.pack(side="left", padx=(8, 0))
-
-    status_labels[key] = label
-
-
-def refresh_status():
-    """Updates the front page AND the badge inside every open page."""
-    status = shared_connections.get_status()
-    users = shared_connections.get_users()
-
-    # front page
-    for key, label in status_labels.items():
-        text, color = _status_text(status.get(key), users.get(key))
-        label.config(text=text, fg=color)
-
-    # badges inside the pages
-    alive = []
-
-    for window, badge, labels in BADGES:
-        try:
-            if not window.winfo_exists():
-                continue
-        except Exception:
-            continue
-
-        for key, dot in labels.items():
-            color = CONNECTED_GREEN if status.get(key) else DISCONNECTED_RED
-            dot.config(fg=color)
-
-        try:
-            badge.lift()        # keep it above the page's own widgets
-        except Exception:
-            pass
-
-        alive.append((window, badge, labels))
-
-    BADGES[:] = alive
-
-    root.after(500, refresh_status)
-
-
-def check_disconnect_events():
-    """Popup when an instrument is lost during the work."""
-    events = shared_connections.pop_events()
-
-    if events:
-        # one popup per instrument (not one per event)
-        reasons = {}
-        for name, reason in events:
-            reasons.setdefault(name, reason)
-
-        lines = []
-        for name, reason in reasons.items():
-            lines.append(
-                f"{INSTRUMENT_NAMES.get(name, name)} is DISCONNECTED.\n"
-                f"Reason: {reason}"
-            )
-
-        messagebox.showwarning(
-            "Instrument disconnected",
-            "\n\n".join(lines)
-            + "\n\nAny measurement running on it may have stopped.\n"
-              "The program keeps trying to reconnect automatically.",
-            parent=_popup_parent(),
-        )
-
-    root.after(300, check_disconnect_events)
-
-
-refresh_status()
-
 cards = tk.Frame(content, bg=CONTENT_BG)
 cards.pack(fill="both", expand=True, padx=36, pady=(34, 20))
 
@@ -558,22 +432,10 @@ for column, (badge, title, subtitle, text, color, dark, command) in enumerate(
     ).grid(row=0, column=column, sticky="nsew", padx=12, pady=6)
 
 
-# ============================================================
-# CONNECT BOTH INSTRUMENTS AT START-UP, CLOSE ONLY AT EXIT
-# ============================================================
-
-# Connects both instruments now and keeps them connected
-# (it reconnects by itself if one is switched off and on again).
-shared_connections.start_monitor()
-
-root.after(300, check_disconnect_events)
-
-
 def on_app_close():
     for key in list(PAGES):
         _close_page(key)
 
-    shared_connections.close_all()   # the ONLY place connections are closed
     root.destroy()
 
 

@@ -17,7 +17,7 @@ from hioki_functionality import (
 # CONNECTION SETTINGS
 # ============================================================
 
-SMU_IP = "192.168.2.166"
+SMU_IP = "192.168.2.250"
 SMU_PORT = 5025
 
 HIOKI_IP = "192.168.1.2"
@@ -173,8 +173,6 @@ class SocketInstrument(threading.Thread):
         raise NotImplementedError
 
     def run(self): #This is the main thread execution function.
-        self.connect()
-
         while self.running:
             try:
                 command = self.commands.get(timeout=0.1)
@@ -209,6 +207,9 @@ class SMUWorker(SocketInstrument):
 
     def connect(self): #This function is responsible for connecting to the SMU
         try:
+            acquired, other = acquire("SMU", PAGE_OWNER)
+            if not acquired:
+                raise RuntimeError(f"SMU is in use by {other}.")
             self.open_socket()
 
             other = busy_other("SMU", PAGE_OWNER)
@@ -222,6 +223,11 @@ class SMUWorker(SocketInstrument):
         except Exception as e:
             print("SMU connection error:", e)
             self.connected = False
+            self.last_connect_error = f"{self.ip}:{self.port} — {e}"
+            if self.sock is not None:
+                drop_socket("SMU", notify=False)
+                self.sock = None
+            release("SMU", PAGE_OWNER)
             return False
 
     def prepare(self):
@@ -249,13 +255,14 @@ class SMUWorker(SocketInstrument):
 
     def set_voltage(self, voltage):
         voltage = float(voltage)
+        if not self.connected:
+            raise RuntimeError("SMU is disconnected. Connect both instruments first.")
         last_error = None
 
         for attempt in range(3):
             try:
                 if not self.connected:
-                    if not self.connect():
-                        raise RuntimeError("Unable to reconnect SMU")
+                    raise RuntimeError("SMU disconnected during the operation.")
 
                 self.write(f":SOURce1:VOLTage {voltage:.12g}")
                 self.current_voltage = voltage
@@ -270,12 +277,13 @@ class SMUWorker(SocketInstrument):
 
                 if attempt < 2:
                     time.sleep(0.05)
-                    self.connect()
 
         raise RuntimeError(f"SMU voltage failed after 3 attempts: {last_error}")
 
     def set_compliance(self, compliance_ua):
         compliance_ua = float(compliance_ua)
+        if not self.connected:
+            raise RuntimeError("SMU is disconnected. Connect both instruments first.")
 
         if compliance_ua <= 0:
             raise ValueError("Compliance must be greater than 0 uA")
@@ -286,8 +294,7 @@ class SMUWorker(SocketInstrument):
         for attempt in range(3):
             try:
                 if not self.connected:
-                    if not self.connect():
-                        raise RuntimeError("Unable to reconnect SMU")
+                    raise RuntimeError("SMU disconnected during the operation.")
 
                 print(
                     f"Setting SMU current compliance: "
@@ -368,11 +375,6 @@ class SMUWorker(SocketInstrument):
 
                 if attempt < 2:
                     time.sleep(0.2)
-                    print("Reconnecting to SMU...")
-                    try:
-                        self.connect()
-                    except Exception as reconnect_error:
-                        print("SMU reconnect error:", reconnect_error)
 
         raise RuntimeError(
             f"Unable to set SMU current compliance after 3 attempts: {last_error}"
@@ -380,8 +382,7 @@ class SMUWorker(SocketInstrument):
 
     def output_on(self):
         if not self.connected:
-            if not self.connect():
-                raise RuntimeError("SMU is not connected")
+            raise RuntimeError("SMU is disconnected. Connect both instruments first.")
         self.write(":OUTPut1 ON")
         return True
 
@@ -408,7 +409,31 @@ class SMUWorker(SocketInstrument):
     def handle(self, command):
         name = command[0]
 
-        if name == "set_voltage":
+        if name == "connect":
+            _, result_queue = command
+            if self.connect():
+                result_queue.put(("OK", True))
+            else:
+                result_queue.put(("ERROR", getattr(self, "last_connect_error", "SMU connection failed")))
+
+        elif name == "disconnect":
+            _, result_queue = command
+            other = busy_other("SMU", PAGE_OWNER)
+            error = None
+            if other is None:
+                try:
+                    self.output_off()
+                except Exception as e:
+                    error = str(e)
+                # Clear the shared socket even if this worker's local
+                # reference was lost during a communication error.
+                drop_socket("SMU", notify=False)
+            self.sock = None
+            self.connected = False
+            release("SMU", PAGE_OWNER)
+            result_queue.put(("ERROR", error) if error else ("OK", None))
+
+        elif name == "set_voltage":
             _, voltage, result_queue = command
             self.reply(result_queue, lambda: (self.set_voltage(voltage), voltage)[1])
 
@@ -446,7 +471,11 @@ class SMUWorker(SocketInstrument):
         except Exception:
             pass
         self.commands.put(None)
-        self.close_socket()
+        if not busy_other("SMU", PAGE_OWNER):
+            drop_socket("SMU", notify=False)
+        self.sock = None
+        self.connected = False
+        release("SMU", PAGE_OWNER)
 
 
 # ============================================================
@@ -467,6 +496,9 @@ class HiokiWorker(SocketInstrument):
 
     def connect(self):
         try:
+            acquired, other = acquire("Hioki", PAGE_OWNER)
+            if not acquired:
+                raise RuntimeError(f"Hioki is in use by {other}.")
             self.open_socket()
 
             other = busy_other("Hioki", PAGE_OWNER)
@@ -475,11 +507,17 @@ class HiokiWorker(SocketInstrument):
                 print(f"Hioki is in use by the {other}: attached only")
                 return True
 
+            self.write(":REM")
             self.configure()
             return True
         except Exception as e:
             print("Hioki connection error:", e)
             self.connected = False
+            self.last_connect_error = f"{self.ip}:{self.port} — {e}"
+            if self.sock is not None:
+                drop_socket("Hioki", notify=False)
+                self.sock = None
+            release("Hioki", PAGE_OWNER)
             return False
 
     def clear_input(self):
@@ -625,7 +663,32 @@ class HiokiWorker(SocketInstrument):
     def handle(self, command):
         name = command[0]
 
-        if name == "set_frequency":
+        if name == "connect":
+            _, result_queue = command
+            if self.connect():
+                result_queue.put(("OK", True))
+            else:
+                result_queue.put(("ERROR", getattr(self, "last_connect_error", "Hioki connection failed")))
+
+        elif name == "disconnect":
+            _, result_queue = command
+            other = busy_other("Hioki", PAGE_OWNER)
+            try:
+                if self.sock and other is None:
+                    self.write(":ABORt")
+                    self.write(":LOC")
+            except Exception:
+                pass
+            self.connected = False
+            if other is None:
+                # Drop the registered socket even when this worker no
+                # longer has a local reference to it.
+                drop_socket("Hioki", notify=False)
+            self.sock = None
+            release("Hioki", PAGE_OWNER)
+            result_queue.put(("OK", None))
+
+        elif name == "set_frequency":
             _, frequency, result_queue = command
             self.reply(result_queue, lambda: self.set_frequency(frequency))
 
@@ -648,9 +711,14 @@ class HiokiWorker(SocketInstrument):
             # never touch the Hioki while ANOTHER page is using it
             if not busy_other("Hioki", PAGE_OWNER):
                 self.write(":ABORt")
+                self.write(":LOC")
         except Exception:
             pass
-        self.close_socket()
+        if not busy_other("Hioki", PAGE_OWNER):
+            drop_socket("Hioki", notify=False)
+        self.sock = None
+        self.connected = False
+        release("Hioki", PAGE_OWNER)
 
 
 # ============================================================
@@ -1082,6 +1150,9 @@ class Sheet2Logic:
 
         if self.running_sweep:
             return
+        if not (self.smu_worker.connected and self.hioki_worker.connected):
+            messagebox.showwarning("Instrument disconnected", "Connect both instruments before starting a measurement.", parent=self.winfo_toplevel())
+            return
 
         if self.runs and self.graph_mode == "CONSTANT":
             messagebox.showwarning(
@@ -1439,6 +1510,9 @@ class Sheet2Logic:
 
     def start_constant(self):
         if self.running_sweep:
+            return
+        if not (self.smu_worker.connected and self.hioki_worker.connected):
+            messagebox.showwarning("Instrument disconnected", "Connect both instruments before starting a measurement.", parent=self.winfo_toplevel())
             return
 
         try:

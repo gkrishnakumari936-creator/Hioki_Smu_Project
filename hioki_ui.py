@@ -6,6 +6,7 @@ import queue
 import time
 
 import numpy as np
+from matplotlib.colors import to_rgba
 
 from collections import deque
 
@@ -18,8 +19,6 @@ from auto_save import ReadingRecorder, remove_csv
 from hioki_functionality import (
     HiokiWorker,
     save_excel,
-    get_status,
-    start_monitor,
     close_all,
     DEFAULT_FREQUENCY_KHZ,
     DEFAULT_INTERVAL_MS,
@@ -55,8 +54,6 @@ DISABLED_FG = "#a3aebb"
 FONT      = ("Segoe UI", 10)
 FONT_BOLD = ("Segoe UI", 10, "bold")
 
-BADGE_GREEN = GREEN
-BADGE_RED = RED
 
 CS_COLOR = "#2563eb"   # blue -> LEFT  axis
 CP_COLOR = "#ef4444"   # red  -> RIGHT axis
@@ -71,8 +68,8 @@ PARAM_UNITS = {
     "Z":   ("Ω",    1.0),
     "Y":   ("S",    1.0),
     "θ":   ("deg",  1.0),
-    "Cs":  ("nF",   1e9),
-    "Cp":  ("nF",   1e9),
+    "Cs":  ("pF",   1e12),
+    "Cp":  ("pF",   1e12),
     "D":   ("",     1.0),
     "Ls":  ("µH",   1e6),
     "Lp":  ("µH",   1e6),
@@ -177,6 +174,13 @@ def apply_theme(root, style):
     button("Primary.TButton", BLUE, BLUE_HV)
     button("Green.TButton", GREEN, GREEN_HV)      # Start
     button("Red.TButton", RED, RED_HV)            # Stop
+    button("ConnectionOff.TButton", RED, RED_HV)
+    button("ConnectionOn.TButton", GREEN, GREEN_HV)
+    style.map(
+        "ConnectionOn.TButton",
+        background=[("disabled", GREEN), ("pressed", GREEN_HV), ("active", GREEN_HV)],
+        foreground=[("disabled", "white")],
+    )
 
     # inputs
     style.configure(
@@ -302,7 +306,6 @@ class HiokiApp:
 
         self.build_gui()
 
-        self.update_connection_badge()
 
         # PROCESS QUEUE
 
@@ -360,7 +363,7 @@ class HiokiApp:
         return None
 
     # ========================================================
-    # AXIS TICK TEXT  (same style as the instrument: -594.663 nF)
+    # AXIS TICK TEXT  (same style as the instrument: -594.663 pF)
     # ========================================================
 
     def tick_text(self, side):
@@ -370,7 +373,7 @@ class HiokiApp:
         def fmt(value, _pos=None):
             a, b = self.graph_slots
             name = self.run_names[a if side == "left" else b]
-            # the axis holds shown units (nF ...) -> back to the raw SI value
+            # the axis holds shown units (pF ...) -> back to the raw SI value
             return format_engineering(value / unit_of(name)[1], name)
 
         return fmt
@@ -384,6 +387,7 @@ class HiokiApp:
         # ---------------- HEADER BAR ----------------
 
         header = tk.Frame(self.root, bg=HEADER)
+        self.header = header
         header.pack(fill="x")
 
         tk.Label(
@@ -430,20 +434,16 @@ class HiokiApp:
         )
         self.set_frequency_button.grid(row=0, column=2, padx=5, pady=5)
 
-        # Connection badge (right side)
-
-        self.connection_badge = tk.Label(
-            control_frame,
-            text="● Disconnected",
-            bg=BADGE_RED,
-            fg="white",
-            font=("Segoe UI", 10, "bold"),
-            padx=14,
-            pady=4
+        self.connect_button = ttk.Button(
+            control_frame, text="Connect", command=self.connect_instrument,
+            style="ConnectionOff.TButton"
         )
-        self.connection_badge.grid(
-            row=0, column=5, padx=5, pady=5, sticky="e"
+        self.connect_button.grid(row=0, column=3, padx=5, pady=5)
+        self.disconnect_button = ttk.Button(
+            control_frame, text="Disconnect", command=self.disconnect_instrument,
+            state="disabled", style="Red.TButton"
         )
+        self.disconnect_button.grid(row=0, column=4, padx=5, pady=5)
 
         # Interval + buttons
 
@@ -477,13 +477,6 @@ class HiokiApp:
         self.stop_button.grid(row=1, column=4, padx=5, pady=5)
 
         # Connection text + status
-
-        self.connection_label = ttk.Label(
-            control_frame, text="Connection: Checking..."
-        )
-        self.connection_label.grid(
-            row=2, column=0, columnspan=3, padx=5, pady=5, sticky="w"
-        )
 
         self.status_label = ttk.Label(
             control_frame, text="Status: Ready"
@@ -711,14 +704,17 @@ class HiokiApp:
         self.ax2.tick_params(axis="y", colors=CP_COLOR)
 
         self.line1, = self.ax.plot(
-            [], [], color=CS_COLOR, marker="o",
-            markersize=4, linewidth=1.3, label="Parameter 1"
+            [], [], color=CS_COLOR, marker="None",
+            linewidth=1.0, label="Parameter 1"
         )
 
         self.line2, = self.ax2.plot(
-            [], [], color=CP_COLOR, marker="o",
-            markersize=4, linewidth=1.3, label="Parameter 2"
+            [], [], color=CP_COLOR, marker="None",
+            linewidth=1.0, label="Parameter 2"
         )
+        # A fading point layer keeps the newest live measurements prominent.
+        self.points1 = self.ax.scatter([], [], s=15, color=CS_COLOR, zorder=4)
+        self.points2 = self.ax2.scatter([], [], s=15, color=CP_COLOR, zorder=4)
 
         # many ticks, written like the instrument: 3 digits . 3 digits + unit
         for axis in (self.ax, self.ax2):
@@ -794,16 +790,21 @@ class HiokiApp:
         self.ax2.legend(handles=[self.line1, self.line2], loc="best")
 
     def apply_graph_style(self):
-        """Dots = dots + line (current look). Line = straight line only."""
+        """Choose a clean line view or a line with fading reading markers."""
         if self.graph_style.get() == "Dots":
             for line in (self.line1, self.line2):
-                line.set_marker("o")
-                line.set_markersize(4)
-                line.set_linewidth(1.3)
+                line.set_marker("None")
+                line.set_linewidth(0.8)
+                line.set_alpha(0.28)
+            self.points1.set_visible(True)
+            self.points2.set_visible(True)
         else:
             for line in (self.line1, self.line2):
                 line.set_marker("None")
                 line.set_linewidth(1.8)
+                line.set_alpha(1.0)
+            self.points1.set_visible(False)
+            self.points2.set_visible(False)
 
         self.canvas.draw_idle()
 
@@ -831,33 +832,6 @@ class HiokiApp:
 
         self.apply_graph_labels()
         self.update_graph(reschedule=False)
-
-    # ========================================================
-    # CONNECTION BADGE (green = connected, red = disconnected)
-    # ========================================================
-
-    def update_connection_badge(self):
-
-        try:
-
-            if get_status().get("Hioki"):
-
-                self.connection_badge.config(
-                    text="● Connected",
-                    bg=BADGE_GREEN
-                )
-
-            else:
-
-                self.connection_badge.config(
-                    text="● Disconnected",
-                    bg=BADGE_RED
-                )
-
-            self.root.after(500, self.update_connection_badge)
-
-        except tk.TclError:
-            pass
 
     # ========================================================
     # HOVER TOOLTIP
@@ -977,6 +951,16 @@ class HiokiApp:
             text=f"Status: Setting frequency to {frequency:.3f} kHz..."
         )
 
+    def connect_instrument(self):
+        self.connect_button.config(state="disabled")
+        self.worker.command_queue.put(("connect",))
+        self.status_label.config(text="Status: Connecting to Hioki...")
+
+    def disconnect_instrument(self):
+        if self.live_running:
+            self.stop_live()
+        self.worker.command_queue.put(("disconnect",))
+
     # ========================================================
     # PARAMETER CHANGED
     # ========================================================
@@ -1013,6 +997,9 @@ class HiokiApp:
     def start_live(self):
 
         if self.live_running:
+            return
+        if not self.worker.connected:
+            self.status_label.config(text="Status: Click Connect before starting live measurement.")
             return
 
         # READ INTERVAL
@@ -1103,6 +1090,8 @@ class HiokiApp:
 
         self.line1.set_data([], [])
         self.line2.set_data([], [])
+        self.points1.set_offsets(np.empty((0, 2)))
+        self.points2.set_offsets(np.empty((0, 2)))
 
         self.ax.relim()
         self.ax.autoscale_view()
@@ -1181,21 +1170,22 @@ class HiokiApp:
 
                     if connected:
 
-                        self.connection_label.config(
-                            text="Connection: Hioki Connected",
-                            foreground="green"
-                        )
-
                         self.status_label.config(
                             text="Status: Connected - " + message
                         )
+                        self.connect_button.config(
+                            text="Connected", state="disabled",
+                            style="ConnectionOn.TButton"
+                        )
+                        self.disconnect_button.config(state="normal", style="Red.TButton")
 
                     else:
 
-                        self.connection_label.config(
-                            text="Connection: Not Connected",
-                            foreground="red"
+                        self.connect_button.config(
+                            text="Connect", state="normal",
+                            style="ConnectionOff.TButton"
                         )
+                        self.disconnect_button.config(state="disabled", style="TButton")
 
                         if not self.live_running:
 
@@ -1471,24 +1461,29 @@ class HiokiApp:
             scale_a = unit_of(self.run_names[a])[1]
             scale_b = unit_of(self.run_names[b])[1]
 
-            # Keep all readings in memory, but draw at most 2500 points.
+            # Keep full-resolution readings for saving, while the graph shows
+            # a five-second rolling window whose older markers fade away.
             x_all = np.asarray(self.time_data, dtype=float)
             y1_all = np.asarray(self.slot_data[a], dtype=float) * scale_a
             y2_all = np.asarray(self.slot_data[b], dtype=float) * scale_b
-
-            step = max(1, len(x_all) // 2500)
-            x = x_all[::step]
-            y1 = y1_all[::step]
-            y2 = y2_all[::step]
-
-            # Always include the newest reading.
-            if x[-1] != x_all[-1]:
-                x = np.append(x, x_all[-1])
-                y1 = np.append(y1, y1_all[-1])
-                y2 = np.append(y2, y2_all[-1])
+            window_ms = 5000.0
+            newest = x_all[-1]
+            keep = x_all >= newest - window_ms
+            x, y1, y2 = x_all[keep], y1_all[keep], y2_all[keep]
 
             self.line1.set_data(x, y1)
             self.line2.set_data(x, y2)
+            if len(x):
+                alpha = np.clip((x - (newest - window_ms)) / window_ms, 0.06, 1.0)
+                colors1 = np.tile(to_rgba(CS_COLOR), (len(x), 1))
+                colors2 = np.tile(to_rgba(CP_COLOR), (len(x), 1))
+                colors1[:, 3] = alpha
+                colors2[:, 3] = alpha
+                self.points1.set_offsets(np.column_stack((x, y1)))
+                self.points2.set_offsets(np.column_stack((x, y2)))
+                self.points1.set_facecolors(colors1)
+                self.points2.set_facecolors(colors2)
+                self.ax.set_xlim(max(0.0, newest - window_ms), max(window_ms, newest))
 
             self.ax.relim()
             self.ax.autoscale_view()
@@ -1590,8 +1585,6 @@ class HiokiApp:
 # ============================================================
 
 if __name__ == "__main__":
-
-    start_monitor()
 
     root = tk.Tk()
 

@@ -3,17 +3,18 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 import numpy as np
+from matplotlib.colors import to_rgba
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.ticker import ScalarFormatter
-from hioki_functionality import get_status, start_monitor, close_all
-
 from smu_functionality import (
-    POLL_MS, LIVE_DISPLAY_POINTS, HOVER_PIXELS,
+    POLL_MS, HOVER_PIXELS,
     LIVE_START_TEXT, LIVE_STOP_TEXT, SWEEP_START_TEXT, SWEEP_STOP_TEXT,
     GREEN, RED, GREY,
     MeasurementController,
 )
+
+GRAPH_FADE_WINDOW_S = 5.0
 
 
 # ============================================================
@@ -152,6 +153,13 @@ def apply_theme(root):
     button("Primary.TButton", ACCENT, ACCENT_HV)
     button("Start.TButton", OK_GREEN, OK_GREEN_HV)
     button("Stop.TButton", STOP_RED, STOP_RED_HV)
+    button("ConnectionOff.TButton", STOP_RED, STOP_RED_HV)
+    button("ConnectionOn.TButton", OK_GREEN, OK_GREEN_HV)
+    style.map(
+        "ConnectionOn.TButton",
+        background=[("disabled", OK_GREEN), ("pressed", OK_GREEN_HV), ("active", OK_GREEN_HV)],
+        foreground=[("disabled", "white")],
+    )
 
     # inputs
     style.configure(
@@ -227,6 +235,7 @@ class LiveVIApp(tk.Frame):
 
         # ---------------- header bar ----------------
         header = tk.Frame(self, bg=HEADER)
+        self.header = header
         header.pack(fill="x")
 
         tk.Label(
@@ -236,6 +245,19 @@ class LiveVIApp(tk.Frame):
             font=("Segoe UI", 14, "bold"),
             padx=16, pady=10,
         ).pack(side="left")
+
+        connection_controls = ttk.Frame(header)
+        connection_controls.pack(side="right", padx=12)
+        self.connect_button = ttk.Button(
+            connection_controls, text="Connect", command=self.connect_smu,
+            style="ConnectionOff.TButton"
+        )
+        self.connect_button.pack(side="left", padx=4)
+        self.disconnect_button = ttk.Button(
+            connection_controls, text="Disconnect", command=self.disconnect_smu,
+            state="disabled", style="Stop.TButton"
+        )
+        self.disconnect_button.pack(side="left", padx=4)
 
         self._build_status_bar()
 
@@ -256,40 +278,22 @@ class LiveVIApp(tk.Frame):
         self._build_graph()
 
         self._update_run_ui()
-        self._update_smu_badge()
 
     def _build_status_bar(self):
-        # No separate "SMU Status" row any more: the connection badge sits in
-        # the first row of each settings box (see _add_badge).
-        # These are kept but not shown, because other code still updates them
+        # These status variables are retained for measurement messages.
         self.status_var = tk.StringVar(value="")
         self.output_var = tk.StringVar(value="")
         self.run_indicator = tk.Label(self, text="● STOPPED", fg=RED, bg="#ffffff")
-        self.smu_badges = []
+    def connect_smu(self):
+        self.connect_button.config(state="disabled")
+        self.ctrl.connect()
 
-    def _add_badge(self, box):
-        """Connection badge in the first row (right side) of a settings box."""
-        badge = tk.Label(
-            box, text="● Disconnected", bg=STOP_RED, fg="white",
-            font=("Segoe UI", 10, "bold"), padx=14, pady=4,
-        )
-        box.columnconfigure(6, weight=1)
-        badge.grid(row=0, column=6, sticky="e", padx=10, pady=4)
-        self.smu_badges.append(badge)
-
-    def _update_smu_badge(self):
-        if self._closing:
+    def disconnect_smu(self):
+        if self.ctrl.mode_running:
+            messagebox.showwarning("Measurement running", "Stop the measurement before disconnecting the SMU.", parent=self)
             return
-        try:
-            connected = get_status().get("SMU")
-            for badge in self.smu_badges:
-                if connected:
-                    badge.config(text="● Connected", bg=OK_GREEN)
-                else:
-                    badge.config(text="● Disconnected", bg=STOP_RED)
-            self.after(500, self._update_smu_badge)
-        except tk.TclError:
-            pass
+        self.disconnect_button.config(state="disabled")
+        self.ctrl.disconnect()
 
     def _build_live_tab(self, tab):
         live = ttk.LabelFrame(tab, text="Constant-voltage settings", padding=8)
@@ -300,7 +304,6 @@ class LiveVIApp(tk.Frame):
 
         self._field(live, "Set voltage (V)", self.live_voltage, 0, 0)
         self._field(live, "Current limit (µA)", self.live_limit, 0, 2)
-        self._add_badge(live)
 
         # X axis is always TIME. Choose what is drawn on the Y axis.
         self.live_y = tk.StringVar(value="Current (µA)")
@@ -343,7 +346,6 @@ class LiveVIApp(tk.Frame):
 
         self._field(sweep, "Start voltage (V)", self.start_v, 0, 0)
         self._field(sweep, "Stop voltage (V)", self.stop_v, 0, 2)
-        self._add_badge(sweep)
 
         ttk.Label(sweep, text="Sweep type").grid(
             row=1, column=0, padx=4, pady=6, sticky="w"
@@ -472,8 +474,13 @@ class LiveVIApp(tk.Frame):
             spine.set_color(BORDER)
 
         (self.line,) = self.ax.plot(
-            [], [], marker="o", markersize=4, linewidth=1.4,
+            [], [], marker="None", markersize=4, linewidth=1.4,
             linestyle="-", alpha=0.90, color="#2563eb",
+            label="Measured readings",
+        )
+
+        self.reading_points = self.ax.scatter(
+            [], [], s=16, color="#2563eb", zorder=3,
             label="Measured readings",
         )
 
@@ -482,7 +489,7 @@ class LiveVIApp(tk.Frame):
             color="#ef4444", label="Latest reading",
         )
 
-        self.ax.legend(loc="best")
+        self.ax.legend(handles=[self.reading_points, self.latest_point], loc="best")
 
         self.ax.xaxis.set_major_formatter(ScalarFormatter(useOffset=False))
         self.ax.yaxis.set_major_formatter(ScalarFormatter(useOffset=False))
@@ -560,6 +567,17 @@ class LiveVIApp(tk.Frame):
 
             if name == "status":
                 self.status_var.set(event[1])
+            elif name == "connection":
+                if event[1]:
+                    self.connect_button.config(text="Connected", state="disabled", style="ConnectionOn.TButton")
+                    self.disconnect_button.config(state="normal")
+                else:
+                    self.connect_button.config(text="Connect", state="normal", style="ConnectionOff.TButton")
+                    self.disconnect_button.config(state="disabled")
+                    if len(event) > 2:
+                        messagebox.showerror(
+                            "SMU connection failed", event[2], parent=self.winfo_toplevel()
+                        )
             elif name == "output":
                 self.output_var.set(event[1])
             elif name == "points":
@@ -640,14 +658,14 @@ class LiveVIApp(tk.Frame):
     def _apply_graph_style(self):
         """Dots = dots + line (current look). Line = straight line only."""
         if self.graph_style.get() == "Dots":
-            self.line.set_marker("o")
-            self.line.set_markersize(4)
             self.line.set_linewidth(1.4)
+            self.reading_points.set_visible(True)
             self.latest_point.set_visible(True)
-            handles = [self.line, self.latest_point]
+            handles = [self.reading_points, self.latest_point]
         else:
             self.line.set_marker("None")
             self.line.set_linewidth(1.8)
+            self.reading_points.set_visible(False)
             self.latest_point.set_visible(False)      # no dots at all
             handles = [self.line]
 
@@ -678,10 +696,19 @@ class LiveVIApp(tk.Frame):
 
             xlabel = "Time (s)"
 
-            # draw only the latest readings
-            display_count = max(1, min(len(x), LIVE_DISPLAY_POINTS))
-            self._plot_start = max(0, len(x) - display_count)
-            x, y = x[-display_count:], y[-display_count:]
+            # Show a five-second trail and fade older reading dots.
+            x_all = x
+            y_all = y
+            cutoff = max(0.0, x_all[-1] - GRAPH_FADE_WINDOW_S) if x_all else 0.0
+            self._plot_start = next(
+                (i for i, value in enumerate(x_all) if value >= cutoff), 0
+            )
+            x = x_all[self._plot_start:]
+            y = y_all[self._plot_start:]
+            alphas = [
+                max(0.06, min(1.0, (value - cutoff) / GRAPH_FADE_WINDOW_S))
+                for value in x
+            ]
 
         else:
             # Sweep: X = the voltage that was SET, Y = measured current
@@ -692,12 +719,24 @@ class LiveVIApp(tk.Frame):
             title = "I–V curve"
             min_ypad = 0.15
             self._plot_start = 0
+            alphas = [
+                1.0 if len(x) < 2 else 0.06 + 0.94 * i / (len(x) - 1)
+                for i in range(len(x))
+            ]
 
         self.ax.set_xlabel(xlabel)
         self.ax.set_ylabel(ylabel)
         self.ax.set_title(title, fontsize=12, fontweight="bold", color=HEADER)
 
         self.line.set_data(x, y)
+        self.reading_points.set_offsets(
+            np.column_stack((x, y)) if x else np.empty((0, 2))
+        )
+        base_color = to_rgba("#2563eb")
+        point_colors = [(*base_color[:3], alpha) for alpha in alphas]
+        self.reading_points.set_facecolors(point_colors)
+        self.reading_points.set_edgecolors(point_colors)
+        self.reading_points.set_visible(self.graph_style.get() == "Dots")
 
         if x:
             self.latest_point.set_data([x[-1]], [y[-1]])
@@ -810,8 +849,6 @@ class LiveVIApp(tk.Frame):
 
 
 if __name__ == "__main__":
-    start_monitor()
-
     root = tk.Tk()
     root.title("Keysight B2912B — Voltage / Current")
     root.geometry("1400x850")
@@ -820,4 +857,3 @@ if __name__ == "__main__":
     root.protocol("WM_DELETE_WINDOW", app.close)
 
     root.mainloop()
-    close_all()
