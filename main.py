@@ -55,6 +55,16 @@ def load_logo(max_w, max_h):
             from PIL import Image, ImageTk
 
             image = Image.open(path).convert("RGBA")
+            # Trim empty/white image margins so the visible logo, rather than
+            # the source canvas, is what gets fitted into the header badge.
+            from PIL import ImageChops
+            background = Image.new("RGBA", image.size, "white")
+            diff = ImageChops.difference(image, background).convert("RGB")
+            # JPEG logos can have compression noise in their white margins;
+            # ignore those near-white pixels when finding the artwork bounds.
+            bbox = diff.point(lambda value: 0 if value < 42 else 255).getbbox()
+            if bbox:
+                image = image.crop(bbox)
             resample = getattr(Image, "Resampling", Image).LANCZOS
             image.thumbnail((max_w, max_h), resample)
             return ImageTk.PhotoImage(image)
@@ -337,13 +347,13 @@ header_left = tk.Frame(header, bg=SIDEBAR_BG)
 header_left.pack(side="left", fill="y", padx=(28, 0))
 
 logo_panel = tk.Frame(header_left, bg="white")
-logo_panel.pack(side="left", pady=14)
+logo_panel.pack(side="left", pady=10)
 
 logo_image = load_logo(150, 56)
 
 if logo_image is not None:
     root.logo_image = logo_image          # keep a reference (else it vanishes)
-    tk.Label(logo_panel, image=logo_image, bg="white").pack(padx=12, pady=8)
+    tk.Label(logo_panel, image=logo_image, bg="white").pack(padx=8, pady=5)
 
     try:
         root.iconphoto(True, logo_image)  # same logo as the window icon
