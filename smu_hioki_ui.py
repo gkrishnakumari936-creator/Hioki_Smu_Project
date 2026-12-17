@@ -478,7 +478,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         graph_frame = ttk.LabelFrame(self, text="Cs / Cp vs Voltage")
         graph_frame.pack(fill="both", expand=True, padx=12, pady=6)
 
-        # ---- graph style: Dots (markers + connecting line) or Line only ----
+        # Dots shows markers with connecting lines; Line hides the markers.
         self.graph_style = tk.StringVar(value="Dots")
 
         style_bar = tk.Frame(graph_frame, bg=CARD)
@@ -640,11 +640,11 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         return run
     
     def current_marker(self):
-        """Dots mode = round dots on the line. Line mode = no dots."""
+        """Dots mode shows markers; Line mode draws connected readings."""
         return "o" if self.graph_style.get() == "Dots" else "None"
 
     def apply_graph_style(self):
-        """Redraw data as dots with connecting lines, or lines only."""
+        """Redraw data as separate dots or as connected lines."""
         self.update_graph()
 
     def set_axes_mode(self, mode):
@@ -971,15 +971,18 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             cp_all = to_pf(run["cp"])
 
             indices = list(range(len(x_all)))
+            # Keep readings at full strength so older points remain visible.
+            alphas = [1.0] * len(indices)
+
             if self.graph_mode == "CONSTANT" and x_all:
-                newest = x_all[-1]
-                fade_start = max(0.0, newest - GRAPH_FADE_WINDOW_S)
-                alphas = [
-                    max(0.12, min(1.0,
-                                  (x_all[i] - fade_start) / GRAPH_FADE_WINDOW_S))
-                    for i in indices
+                newest_time = max(
+                    (r["voltages"][-1] for r in self.runs if r["voltages"]),
+                    default=x_all[-1],
+                )
+                indices = [
+                    i for i, reading_time in enumerate(x_all)
+                    if reading_time >= newest_time - GRAPH_FADE_WINDOW_S
                 ]
-            else:
                 alphas = [1.0] * len(indices)
 
             run["display_indices"] = indices
@@ -989,11 +992,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
             run["cs_line"].set_data(x, cs_y)
             run["cp_line"].set_data(x, cp_y)
-            # Keep the connecting line visible in both styles. Dots mode adds
-            # the point markers; Line mode hides only those markers.
-            line_alpha = 0.45 if self.graph_mode == "CONSTANT" else 1.0
-            run["cs_line"].set_alpha(line_alpha)
-            run["cp_line"].set_alpha(line_alpha)
+            # Keep connecting lines with dots, matching the Hioki graph style.
             run["cs_line"].set_visible(show_cs)
             run["cp_line"].set_visible(show_cp)
             run["cs_points"].set_offsets(
@@ -1017,6 +1016,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             run["cp_points"].set_edgecolors(
                 [(*cp_rgba[:3], alpha) for alpha in alphas]
             )
+            run["cs_points"].set_alpha(1.0)
+            run["cp_points"].set_alpha(1.0)
             run["cs_points"].set_visible(show_cs and dots)
             run["cp_points"].set_visible(show_cp and dots)
 
@@ -1041,7 +1042,13 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         # ---- X axis: the whole sweep range, or the data if no sweep yet ----
         any_points = bool(all_x_shown)
 
-        if self.sweep_range:
+        if self.graph_mode == "CONSTANT" and any_points:
+            newest_time = max(all_x_shown)
+            self.ax.set_xlim(
+                max(0.0, newest_time - GRAPH_FADE_WINDOW_S),
+                max(GRAPH_FADE_WINDOW_S, newest_time),
+            )
+        elif self.sweep_range:
             self.ax.set_xlim(*self.sweep_range)
         elif any_points:
             xmin, xmax = min(all_x_shown), max(all_x_shown)
