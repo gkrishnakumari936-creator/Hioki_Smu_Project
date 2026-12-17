@@ -616,7 +616,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         )
         cp_line, = self.ax2.plot(          # Cp -> RIGHT axis
             [], [], color=cp_color, marker="None", markersize=3.0,
-            linewidth=1.25, linestyle="--",
+            linewidth=1.25, linestyle="-",
             label=f"Cp  {tag}",
         )
         cs_points = self.ax.scatter([], [], s=8, marker="o", color=cs_color, zorder=3)
