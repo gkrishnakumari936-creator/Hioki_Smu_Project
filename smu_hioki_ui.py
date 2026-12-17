@@ -610,15 +610,17 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         # Cs = clear line on top, Cp = wide faint line underneath,
         # so both stay visible even when they overlap.
         cs_line, = self.ax.plot(           # Cs -> LEFT axis
-            [], [], color=cs_color, marker="None", markersize=2.5, linewidth=1.5,
+            [], [], color=cs_color, marker="None", markersize=3.0,
+            linewidth=1.25, linestyle="-",
             label=f"Cs  {tag}",
         )
         cp_line, = self.ax2.plot(          # Cp -> RIGHT axis
-            [], [], color=cp_color, marker="None", markersize=2.5, linewidth=1.5,
+            [], [], color=cp_color, marker="None", markersize=3.0,
+            linewidth=1.25, linestyle="--",
             label=f"Cp  {tag}",
         )
-        cs_points = self.ax.scatter([], [], s=16, color=cs_color, zorder=3)
-        cp_points = self.ax2.scatter([], [], s=16, color=cp_color, zorder=3)
+        cs_points = self.ax.scatter([], [], s=8, marker="o", color=cs_color, zorder=3)
+        cp_points = self.ax2.scatter([], [], s=10, marker="s", color=cp_color, zorder=3)
 
         run = {
             "freq": float(frequency_khz),
@@ -898,11 +900,11 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         cp_ok = is_valid_pf(cp_pf)
 
         # NaN = gap in the graph (never a 1e34 spike)
-        # Give each overlaid constant run its own zero so runs share a time
-        # origin instead of being pushed one after another along the X axis.
+        # Each constant run starts at zero so overlaid frequencies compare by
+        # elapsed time, while every completed trace remains visible.
         if self.graph_mode == "CONSTANT":
-            run = self.runs[-1]
             now = time.perf_counter()
+            run = self.runs[-1]
             if run["time_origin"] is None:
                 run["time_origin"] = now
             x = now - run["time_origin"]
@@ -962,6 +964,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         show_cs = parameter in ("CS", "BOTH")
         show_cp = parameter in ("CP", "BOTH")
         dots = self.graph_style.get() == "Dots"
+        keep_overlay_history = self.graph_mode == "CONSTANT"
 
         # ---- every sweep (frequency) gets drawn on the same graph ----
         cs_shown, cp_shown, all_x_shown = [], [], []
@@ -973,17 +976,6 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             indices = list(range(len(x_all)))
             # Keep readings at full strength so older points remain visible.
             alphas = [1.0] * len(indices)
-
-            if self.graph_mode == "CONSTANT" and x_all:
-                newest_time = max(
-                    (r["voltages"][-1] for r in self.runs if r["voltages"]),
-                    default=x_all[-1],
-                )
-                indices = [
-                    i for i, reading_time in enumerate(x_all)
-                    if reading_time >= newest_time - GRAPH_FADE_WINDOW_S
-                ]
-                alphas = [1.0] * len(indices)
 
             run["display_indices"] = indices
             x = [x_all[i] for i in indices]
@@ -1043,11 +1035,13 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         any_points = bool(all_x_shown)
 
         if self.graph_mode == "CONSTANT" and any_points:
-            newest_time = max(all_x_shown)
-            self.ax.set_xlim(
-                max(0.0, newest_time - GRAPH_FADE_WINDOW_S),
-                max(GRAPH_FADE_WINDOW_S, newest_time),
+            # All overlaid runs share elapsed-time zero; preserve the complete
+            # history and extend the axis to the longest run.
+            xmax = max(
+                (max(run["voltages"]) for run in self.runs if run["voltages"]),
+                default=max(all_x_shown),
             )
+            self.ax.set_xlim(0.0, max(GRAPH_FADE_WINDOW_S, xmax))
         elif self.sweep_range:
             self.ax.set_xlim(*self.sweep_range)
         elif any_points:
