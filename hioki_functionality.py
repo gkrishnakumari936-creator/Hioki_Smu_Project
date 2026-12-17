@@ -26,11 +26,7 @@ _owner_lock = threading.RLock()      #Multiple threads may incorrectly update or
 _owners = {}                     
 
 
-INSTRUMENTS = {
-    "SMU": ("192.168.1.201", 5025),
-    # "SMU":("169.254.5.2",5025), ------hardware ip address 
-    "Hioki": ("192.168.1.200", 3500),
-}
+INSTRUMENTS = ("SMU", "Hioki")
 
 MONITOR_INTERVAL_S = 2.0
 
@@ -293,12 +289,11 @@ def close_all():            #stops the background monitoring loop and closes all
 # HIOKI SETTINGS
 # ============================================================
 
-IP_ADDRESS = "192.168.1.200"
+IP_ADDRESS = ""
 PORT = 3500
 
 # name used for the "who is using the instrument" rule
 OWNER = "Hioki page"
-IDLE_CHECK = False    # Keep the connection open until the user disconnects.
 
 DEFAULT_FREQUENCY_KHZ = 100.00
 DEFAULT_INTERVAL_MS = 1
@@ -399,6 +394,12 @@ class HiokiWorker(threading.Thread):
 
         self.running = True
         self.live_measurement = False
+        self.live_read_retrying = False
+        self.manual_connect_pending = False
+        self.manual_connect_attempt = 0
+        self.manual_connect_at = 0.0
+        self.last_idn_response = ""
+        self.last_connection_error = ""
 
         self.measurement_interval = DEFAULT_INTERVAL_MS / 1000.0
 
@@ -406,7 +407,6 @@ class HiokiWorker(threading.Thread):
         self.next_emit_time = None
 
         self.read_buffer = b""
-        self.last_data_time = None
 
         self.frequency_khz = DEFAULT_FREQUENCY_KHZ
         self.ip_address = IP_ADDRESS
@@ -504,20 +504,6 @@ class HiokiWorker(threading.Thread):
 
         self.read_buffer = b""
 
-    def link_lost(self, reason):
-        was_live = self.live_measurement
-        old_sock = self.sock
-        self.live_measurement = False
-        self.connected = False
-        self.sock = None
-        self.read_buffer = b""
-        if _shared_sockets.get("Hioki") is old_sock and old_sock is not None:
-            drop_socket("Hioki", f"Connection lost: {reason}", notify=False)
-        release("Hioki", OWNER)
-        self.result_queue.put(("connection", False, f"Connection lost: {reason}"))
-        if was_live:
-            self.result_queue.put(("live_stopped",))
-
     def run_with_retry(self, action):
         if not self.connected or not self.sock:
             raise ConnectionError("Click Connect before controlling the Hioki.")
@@ -564,7 +550,8 @@ class HiokiWorker(threading.Thread):
     # CONNECT
     # --------------------------------------------------------
 
-    def connect(self):  #connects to the Hioki instrument, verifies its identity, and updates the connection status in the GUI.
+    def connect(self, notify=True, retain_owner_on_failure=False,
+                attempts=2, timeout=5.0):  #connects and verifies the Hioki LAN session.
 
         acquired = False
         stage = f"Opening TCP connection to {self.ip_address}:{PORT}"
@@ -573,7 +560,7 @@ class HiokiWorker(threading.Thread):
             if not acquired:
                 raise RuntimeError(f"Hioki is in use by {other_owner}.")
             last_error = None
-            for attempt in range(2):
+            for attempt in range(attempts):
                 try:
                     # Never reuse an earlier page/session socket. A short
                     # pause lets the IM3536 release its previous LAN client.
@@ -581,9 +568,21 @@ class HiokiWorker(threading.Thread):
                     self.sock = None
                     self.read_buffer = b""
                     time.sleep(0.25 if attempt == 0 else 0.75)
-                    self.sock = get_socket("Hioki", self.ip_address, PORT, 5)
+                    self.sock = get_socket(
+                        "Hioki", self.ip_address, PORT, timeout)
+
+                    # A previous run may have left AUTO output active after
+                    # its TCP reader was lost. Stop that stream before asking
+                    # for *IDN?*, otherwise measurement records can be mixed
+                    # ahead of the identification response and keep the
+                    # instrument's transmission-error beeper sounding.
+                    self.send_command(":MEASure:OUTPut:AUTO OFF")
+                    self.send_command(":TRIGger EXTernal")
+                    time.sleep(0.1)
+                    self.flush_input()
+
                     stage = f"Waiting for the Hioki reply to *IDN? at {self.ip_address}:{PORT}"
-                    response = self.query("*IDN?")
+                    response = self.query("*IDN?", timeout=timeout)
 
                     if "HIOKI" not in response.upper():
                         raise ConnectionError(
@@ -593,11 +592,12 @@ class HiokiWorker(threading.Thread):
                     # Keep instrument sounds disabled for this app session.
                     self.send_command(":BEEPer:KEY OFF")
                     self.send_command(":BEEPer:JUDGment OFF")
-                    self.send_command(":JUDGment NORMal")
-                    self.send_command(":COMParator OFF")
                     self.send_command(":REM")
                     self.connected = True
-                    self.result_queue.put(("connection", True, response))
+                    self.last_idn_response = response
+                    self.last_connection_error = ""
+                    if notify:
+                        self.result_queue.put(("connection", True, response))
                     return True
                 except (OSError, ConnectionError) as e:
                     last_error = e
@@ -605,7 +605,7 @@ class HiokiWorker(threading.Thread):
                         drop_socket("Hioki", notify=False)
                     self.sock = None
                     self.read_buffer = b""
-                    if attempt == 1:
+                    if attempt == attempts - 1:
                         raise
             if last_error:
                 raise last_error
@@ -613,16 +613,19 @@ class HiokiWorker(threading.Thread):
         except Exception as e:
 
             self.connected = False
+            self.last_connection_error = str(e)
 
             if self.sock is not None and _shared_sockets.get("Hioki") is self.sock:
                 drop_socket("Hioki", f"Hioki communication error: {e}")
 
             self.sock = None
-            if acquired:
+            if acquired and not retain_owner_on_failure:
                 release("Hioki", OWNER)
 
-            detail = f"{stage} timed out after 5 seconds." if isinstance(e, socket.timeout) else str(e)
-            self.result_queue.put(("connection", False, detail))
+            detail = f"{stage} timed out after {timeout:g} seconds." if isinstance(e, socket.timeout) else str(e)
+            self.last_connection_error = detail
+            if notify:
+                self.result_queue.put(("connection", False, detail))
 
             return False
 
@@ -697,9 +700,6 @@ class HiokiWorker(threading.Thread):
             except Exception:
                 pass
 
-            self.send_command(":JUDGment NORMal")
-            self.send_command(":COMParator OFF")
-
             self.query("*OPC?")
 
             self.flush_input()
@@ -707,9 +707,6 @@ class HiokiWorker(threading.Thread):
             self.result_queue.put(("reset_done",))
 
         except Exception as e:
-
-            if is_link_error(e):
-                self.link_lost(e)
 
             self.result_queue.put(
                 ("error", f"Reset/configuration failed:\n{e}")
@@ -796,7 +793,7 @@ class HiokiWorker(threading.Thread):
     # START REAL LIVE ACQUISITION
     # --------------------------------------------------------
 
-    def start_live(self):      #To configure the Hioki, start its automatic measurement output
+    def start_live(self, notify=True, retain_owner_on_failure=False):      #configure request/response live measurement
 
         if not self.connected:
             raise ConnectionError("Hioki is not connected.")
@@ -824,31 +821,28 @@ class HiokiWorker(threading.Thread):
             # Keep instrument sounds off while repeated measurements run.
             self.send_command(":BEEPer:KEY OFF")
             self.send_command(":BEEPer:JUDGment OFF")
-            self.send_command(":JUDGment NORMal")
-            self.send_command(":COMParator OFF")
 
-            # Live acquisition must trigger measurements internally. In
-            # external-trigger mode the IM3536 waits for a hardware or *TRG
-            # signal, so AUTO output alone never produces readings.
-            self.send_command(":TRIGger INTernal")
-
-            self.send_command(":MEASure:OUTPut:AUTO ON")
+            # Keep automatic output OFF so the meter never sends unsolicited
+            # data. Each PC request triggers one sample and reads it back.
+            self.send_command(":MEASure:OUTPut:AUTO OFF")
+            self.send_command(":TRIGger EXTernal")
 
         except Exception:
-            release("Hioki", OWNER)
+            if not retain_owner_on_failure:
+                release("Hioki", OWNER)
 
             raise
 
         self.live_measurement = True
-
-        self.last_data_time = None
+        self.live_read_retrying = False
 
         self.last_emit_time = None
         self.next_emit_time = None
 
         self.read_buffer = b""
 
-        self.result_queue.put(("live_started",))
+        if notify:
+            self.result_queue.put(("live_started",))
 
     # --------------------------------------------------------
     # STOP LIVE
@@ -927,7 +921,7 @@ class HiokiWorker(threading.Thread):
             return None
 
     # --------------------------------------------------------
-    # PROCESS AUTOMATIC OUTPUT DATA
+    # PROCESS MEASUREMENT RESPONSE DATA
     # --------------------------------------------------------
 
     def process_received_data(self, data):
@@ -1008,8 +1002,37 @@ class HiokiWorker(threading.Thread):
             )
 
     # --------------------------------------------------------
-    # READ AUTOMATIC MEASUREMENT DATA
+    # REQUEST ONE MEASUREMENT WITHOUT AUTOMATIC OUTPUT
     # --------------------------------------------------------
+
+    def try_manual_connect(self):
+        """Keep trying a user-requested connection until it succeeds/cancels."""
+        if not self.manual_connect_pending or not self.running:
+            return
+
+        self.manual_connect_attempt += 1
+        if self.connect(
+                notify=False,
+                retain_owner_on_failure=True,
+                attempts=1,
+                timeout=3.0):
+            self.manual_connect_pending = False
+            self.manual_connect_attempt = 0
+            self.manual_connect_at = 0.0
+            self.result_queue.put((
+                "connection", True,
+                self.last_idn_response or "Hioki connected."
+            ))
+            return
+
+        delay = 1.0
+        self.manual_connect_at = time.monotonic() + delay
+        self.result_queue.put((
+            "connection_retrying",
+            self.manual_connect_attempt,
+            self.last_connection_error or "No response from the Hioki yet.",
+            delay,
+        ))
 
     def read_live_data(self):   #extracts Cs and Cp values from the live data received from Hioki and sends them to the GUI at the specified measurement interval.
 
@@ -1017,54 +1040,36 @@ class HiokiWorker(threading.Thread):
             return
 
         try:
-
-            readable, _, exceptional = select.select(
-                [self.sock], [], [self.sock], 0
+            # Hioki's documented EXT trigger sequence performs one sample
+            # and returns it in the :MEASure? response. No background output
+            # remains pending if the PC pauses reading.
+            request_started = time.monotonic()
+            response = self.query(
+                ":TRIGger EXTernal;*TRG;:MEASure?", timeout=5.0
             )
-
-            if exceptional:
-                raise ConnectionError(
-                    "Hioki socket exception."
-                )
-
-            if not readable:
-                return
-
-            data = self.sock.recv(8192)
-
-            if not data:
-                raise ConnectionError(
-                    "Hioki closed the connection."
-                )
-
-            self.process_received_data(data)
-
-        except BlockingIOError:
-            pass
-
-        except socket.timeout:
-            pass
-
+            self.process_received_data((response + "\r\n").encode("ascii"))
+            if self.live_read_retrying:
+                self.live_read_retrying = False
+                self.result_queue.put(("live_read_resumed",))
+            remaining_interval = self.measurement_interval - (
+                time.monotonic() - request_started
+            )
+            if remaining_interval > 0:
+                time.sleep(remaining_interval)
+        except (socket.timeout, TimeoutError) as e:
+            # A single delayed response must not end a long live run. Keep
+            # the existing socket and retry the next request after draining
+            # any late response at query() startup.
+            if not self.live_read_retrying:
+                self.live_read_retrying = True
+                self.result_queue.put(("live_read_retrying", str(e)))
+            time.sleep(0.25)
         except Exception as e:
-
+            # Keep the TCP socket open. The user decides when to close it with
+            # Disconnect or by closing this page.
             self.live_measurement = False
             self.connected = False
-
-            # the connection is really broken, so drop the shared
-            # socket (the next connect() makes a fresh one)
-            drop_socket("Hioki", f"Live communication error: {e}")
-
-            release("Hioki", OWNER)
-
-            self.sock = None
-
-            self.result_queue.put(
-                ("error", f"Live communication error:\n{e}")
-            )
-
-            self.result_queue.put(
-                ("connection", False, f"Connection lost: {e}")
-            )
+            self.result_queue.put(("live_communication_error", str(e)))
 
     # --------------------------------------------------------
     # WORKER MAIN LOOP
@@ -1072,12 +1077,7 @@ class HiokiWorker(threading.Thread):
 
     def run(self):
 
-        idle_check_interval = 5.0
-        next_idle_check = time.monotonic() + idle_check_interval
-
         while self.running:
-
-            now = time.monotonic()
 
             if (
                 self.connected
@@ -1092,50 +1092,6 @@ class HiokiWorker(threading.Thread):
                 self.result_queue.put(
                     ("connection", False, "Connection reset. Click Connect to reconnect.")
                 )
-            if (
-                self.connected
-                and
-                IDLE_CHECK
-                and not self.live_measurement
-                and now >= next_idle_check
-            ):
-
-
-                if busy_other("Hioki", OWNER) is None:
-
-                    try:
-
-                        response = self.query(
-                            "*IDN?", timeout=5
-                        )
-
-                        if "HIOKI" not in response.upper():
-
-                            raise ConnectionError(
-                                "Hioki did not respond to the connection check."
-                            )
-
-                    except Exception as e:
-
-                        self.connected = False
-
-                        # drop the shared socket (really broken)
-                        drop_socket("Hioki", f"Connection lost: {e}")
-
-                        self.sock = None
-
-                        self.result_queue.put(
-                            (
-                                "connection",
-                                False,
-                                f"Connection lost while checking *IDN? at {self.ip_address}:{PORT}: {e}",
-                            )
-                        )
-
-                next_idle_check = (
-                    time.monotonic() + idle_check_interval
-                )
-
             # PROCESS COMMANDS
 
             try:
@@ -1147,10 +1103,13 @@ class HiokiWorker(threading.Thread):
                     command_type = command[0]
 
                     if command_type == "connect":
-                        self.connect()
+                        self.manual_connect_pending = True
+                        self.manual_connect_attempt = 0
+                        self.manual_connect_at = time.monotonic()
                         continue
 
                     if command_type == "disconnect":
+                        self.manual_connect_pending = False
                         self.stop_live()
                         other_owner = busy_other("Hioki", OWNER)
                         if self.sock and other_owner is None:
@@ -1269,9 +1228,6 @@ class HiokiWorker(threading.Thread):
 
                         except Exception as e:
 
-                            if is_link_error(e):
-                                self.link_lost(e)
-
                             self.result_queue.put(
                                 ("live_start_failed", str(e))
                             )
@@ -1279,11 +1235,17 @@ class HiokiWorker(threading.Thread):
                     # STOP
 
                     elif command_type == "stop":
-
+                        self.manual_connect_pending = False
                         self.stop_live()
 
             except queue.Empty:
                 pass
+
+            # A manual Connect keeps retrying in the background instead of
+            # ending in a one-time TCP timeout. Disconnect cancels the retries.
+            if (self.manual_connect_pending
+                    and time.monotonic() >= self.manual_connect_at):
+                self.try_manual_connect()
 
             # READ REAL DATA FROM HIOKI
 
@@ -1332,6 +1294,7 @@ class HiokiWorker(threading.Thread):
     def shutdown(self):
 
         self.running = False
+        self.manual_connect_pending = False
 
         if not busy_other("Hioki", OWNER):
             self.stop_live()

@@ -19,7 +19,7 @@ from hioki_functionality import (
 # SETTINGS
 # ============================================================
 
-SMU_IP = "192.168.1.201"
+SMU_IP = ""
  # "SMU_IP":"169.254.5.2"
 SMU_PORT = 5025
 SMU_TIMEOUT = 10.0

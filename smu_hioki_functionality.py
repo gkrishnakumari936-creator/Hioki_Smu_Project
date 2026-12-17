@@ -17,10 +17,10 @@ from hioki_functionality import (
 # CONNECTION SETTINGS
 # ============================================================
 
-SMU_IP = "192.168.1.201"
+SMU_IP = ""
 SMU_PORT = 5025
 
-HIOKI_IP = "192.168.1.200"
+HIOKI_IP = ""
 HIOKI_PORT = 3500
 
 # name used for the "who is using the instrument" rule
@@ -558,6 +558,11 @@ class HiokiWorker(SocketInstrument):
         self.clear_input()
 
         commands = [
+            # Never use unsolicited result streaming. This combined page
+            # requests each measurement explicitly with :MEASure? below.
+            ":MEASure:OUTPut:AUTO OFF",
+            ":BEEPer:KEY OFF",
+            ":BEEPer:JUDGment OFF",
             ":FORMat:DATA ASCii",
             ":HEADer OFF",
             ":MODE LCR",

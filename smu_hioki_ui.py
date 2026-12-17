@@ -263,11 +263,9 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         connection_controls.pack(side="right", padx=12)
         ttk.Label(connection_controls, text="SMU IP:").pack(side="left", padx=(4, 2))
         self.smu_ip_entry = ttk.Entry(connection_controls, width=13)
-        self.smu_ip_entry.insert(0, "192.168.1.201")
         self.smu_ip_entry.pack(side="left", padx=3)
         ttk.Label(connection_controls, text="Hioki IP:").pack(side="left", padx=(4, 2))
         self.hioki_ip_entry = ttk.Entry(connection_controls, width=13)
-        self.hioki_ip_entry.insert(0, "192.168.1.200")
         self.hioki_ip_entry.pack(side="left", padx=3)
         self.hioki_connect_button = ttk.Button(
             connection_controls, text="Connect Both", command=self.connect_hioki,

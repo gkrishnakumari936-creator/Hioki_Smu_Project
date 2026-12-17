@@ -19,7 +19,6 @@ from auto_save import ReadingRecorder, remove_csv
 from hioki_functionality import (
     HiokiWorker,
     save_excel,
-    close_all,
     DEFAULT_FREQUENCY_KHZ,
     DEFAULT_INTERVAL_MS,
     PARAMETERS,
@@ -445,7 +444,6 @@ class HiokiApp:
 
         ttk.Label(control_frame, text="Hioki IP:").grid(row=0, column=3, padx=(10, 2), pady=5)
         self.ip_entry = ttk.Entry(control_frame, width=15)
-        self.ip_entry.insert(0, "192.168.1.200")
         self.ip_entry.grid(row=0, column=4, padx=3, pady=5)
 
         self.connect_button = ttk.Button(
@@ -988,9 +986,15 @@ class HiokiApp:
             )
             return
         self.worker.ip_address = ip
-        self.connect_button.config(state="disabled")
+        self.connect_button.config(
+            text="Connecting...", state="disabled",
+            style="ConnectionOff.TButton",
+        )
+        self.disconnect_button.config(state="normal", style="Red.TButton")
         self.worker.command_queue.put(("connect",))
-        self.status_label.config(text="Status: Connecting to Hioki...")
+        self.status_label.config(
+            text="Status: Connecting to Hioki; retrying automatically until connected..."
+        )
 
     def disconnect_instrument(self):
         if self.live_running:
@@ -1241,7 +1245,20 @@ class HiokiApp:
 
                 # CONNECTION
 
-                if result_type == "connection":
+                if result_type == "connection_retrying":
+                    attempt, _reason, delay = result[1:]
+                    self.connect_button.config(
+                        text="Retrying...", state="disabled",
+                        style="ConnectionOff.TButton",
+                    )
+                    self.disconnect_button.config(state="normal", style="Red.TButton")
+                    self.status_label.config(
+                        text=(f"Status: Waiting for Hioki at {self.worker.ip_address} "
+                              f"(attempt {attempt}); retrying in {delay:g} s. "
+                              "Click Disconnect to cancel.")
+                    )
+
+                elif result_type == "connection":
 
                     connected = result[1]
                     message = result[2]
@@ -1270,12 +1287,6 @@ class HiokiApp:
                             self.status_label.config(
                                 text="Status: " + str(message)
                             )
-                            if str(message) != "Disconnected by user":
-                                messagebox.showwarning(
-                                    "Hioki connection failed",
-                                    f"Could not connect to {self.worker.ip_address}. Check the IP address, network, and instrument LAN settings.\n\n{message}",
-                                    parent=self.winfo_toplevel(),
-                                )
 
                 # RESET COMPLETE
 
@@ -1317,11 +1328,31 @@ class HiokiApp:
                 elif result_type == "live_started":
 
                     self.status_label.config(
-                        text=(
-                            "Status: Hioki automatic "
-                            "measurement output started..."
-                        )
+                        text="Status: Live readings running through the connected socket."
                     )
+
+                elif result_type == "live_read_retrying":
+                    self.status_label.config(
+                        text=("Status: Hioki response was delayed; keeping the live run "
+                              "and socket open while retrying readings.")
+                    )
+
+                elif result_type == "live_read_resumed":
+                    self.status_label.config(
+                        text="Status: Live readings resumed on the same socket."
+                    )
+
+                elif result_type == "live_communication_error":
+                    error = result[1]
+                    self.recorder.finish()
+                    self.live_running = False
+                    self._set_live_controls(False)
+                    self.start_button.config(style="Green.TButton")
+                    self.status_label.config(
+                        text=("Status: Live communication stopped: "
+                              f"{error}. Socket left open; click Disconnect to close it.")
+                    )
+                    self.save_run_file()
 
                 # LIVE START FAILED
 
@@ -1687,4 +1718,3 @@ if __name__ == "__main__":
     app = HiokiApp(root)
 
     root.mainloop()
-    close_all()

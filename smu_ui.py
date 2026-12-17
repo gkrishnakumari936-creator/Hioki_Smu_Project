@@ -251,7 +251,6 @@ class LiveVIApp(tk.Frame):
         connection_controls.pack(side="right", padx=12)
         ttk.Label(connection_controls, text="SMU IP:").pack(side="left", padx=(4, 2))
         self.ip_entry = ttk.Entry(connection_controls, width=15)
-        self.ip_entry.insert(0, "192.168.1.201")
         self.ip_entry.pack(side="left", padx=3)
         self.connect_button = ttk.Button(
             connection_controls, text="Connect", command=self.connect_smu,
