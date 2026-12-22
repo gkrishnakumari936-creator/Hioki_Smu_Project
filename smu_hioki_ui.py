@@ -1,8 +1,10 @@
 import math
+from current_units import CurrentEntry
 import queue
 import time
 
 import tkinter as tk
+from window_layout import fit_window
 from tkinter import ttk, messagebox
 
 import numpy as np
@@ -292,6 +294,19 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         right_col = ttk.Frame(top_row)
         right_col.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
+        def arrange_columns(event):
+            narrow = event.width < 1150
+            if getattr(self, "_narrow_controls", None) == narrow:
+                return
+            self._narrow_controls = narrow
+            top_row.columnconfigure(0, weight=1 if narrow else 3)
+            top_row.columnconfigure(1, weight=0 if narrow else 2)
+            right_col.grid_configure(
+                row=1 if narrow else 0, column=0 if narrow else 1,
+                padx=0 if narrow else (6, 0), pady=(6, 0) if narrow else 0)
+
+        top_row.bind("<Configure>", arrange_columns)
+
         # ---------------- measurement settings (left, top) ----------------
         settings = ttk.LabelFrame(left_col, text="Measurement Settings")
         settings.pack(fill="x", pady=(0, 6))
@@ -391,7 +406,10 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         ).grid(row=1, column=2, padx=5, pady=5, sticky="ew")
 
         self.compliance_var = tk.StringVar(value=str(DEFAULT_COMPLIANCE_UA))
-        self.add_field(constant_frame, "Limit (Compliance)", self.compliance_var, 1, 3)
+        ttk.Label(constant_frame, text="Current limit").grid(
+            row=1, column=3, padx=5, pady=5)
+        CurrentEntry(constant_frame, self.compliance_var, width=8).grid(
+            row=1, column=4, padx=5, pady=5)
         ttk.Button(
             constant_frame, text="Set Limit", command=self.set_compliance,
             style="Primary.TButton"
@@ -1085,8 +1103,7 @@ def open_sheet2(parent):
 
     window = tk.Toplevel(parent)
     window.title("Sheet 2 - Keysight SMU + Hioki")
-    window.geometry("1200x850")
-    window.minsize(1000, 700)
+    fit_window(window)
 
     sheet2 = Sheet2App(window)
 
@@ -1109,7 +1126,7 @@ if __name__ == "__main__":
 
     root = tk.Tk()
     root.title("Instrument Measurement Application")
-    root.geometry("1300x900")
+    fit_window(root)
 
     open_sheet2(root)
 

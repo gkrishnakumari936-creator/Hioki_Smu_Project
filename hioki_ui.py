@@ -1,5 +1,6 @@
 
 import tkinter as tk
+from window_layout import fit_window, scrollable_content
 from tkinter import ttk, messagebox
 
 import queue
@@ -243,9 +244,10 @@ class HiokiApp:
         self.root = root
 
         self.root.title("Hioki IM3536 - Live Measurement")
-        self.root.geometry("1100x850")
+        fit_window(self.root)
 
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.content = scrollable_content(self.root, minimum_width=1100)
 
         # QUEUE
 
@@ -394,7 +396,7 @@ class HiokiApp:
 
         # ---------------- HEADER BAR ----------------
 
-        header = tk.Frame(self.root, bg=HEADER)
+        header = tk.Frame(self.content, bg=HEADER)
         self.header = header
         header.pack(fill="x")
 
@@ -406,7 +408,7 @@ class HiokiApp:
             padx=16, pady=10
         ).pack(side="left")
 
-        row1 = ttk.Frame(self.root)
+        row1 = ttk.Frame(self.content)
         row1.pack(fill="x", padx=12, pady=(12, 6))
 
         row1.columnconfigure(0, weight=3, uniform="row1")
@@ -585,7 +587,7 @@ class HiokiApp:
             row=3, column=0, columnspan=4, padx=5, pady=(0, 2), sticky="w"
         )
 
-        row2 = ttk.Frame(self.root)
+        row2 = ttk.Frame(self.content)
         row2.pack(fill="x", padx=12, pady=6)
 
         row2.columnconfigure(0, weight=1, uniform="row2")
@@ -637,7 +639,7 @@ class HiokiApp:
         # ====================================================
 
         readings_frame = ttk.LabelFrame(
-            self.root,
+            self.content,
             text="Recent Readings",
             padding=5
         )
@@ -676,7 +678,7 @@ class HiokiApp:
         # ====================================================
 
         graph_frame = ttk.LabelFrame(
-            self.root,
+            self.content,
             text="Live Graph",
             padding=5
         )

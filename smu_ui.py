@@ -1,4 +1,5 @@
 import math
+from current_units import CurrentEntry, current_in_unit, unit_for_current
 import ipaddress
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -214,13 +215,15 @@ class LiveVIApp(tk.Frame):
         self.pack(fill="both", expand=True)
 
         self.ctrl = MeasurementController()
+        self.reading_unit = tk.StringVar(value="µA")
+        self.last_current = None
 
         # "Dots" = dots + line (current look), "Line" = straight line only
         self.graph_style = tk.StringVar(value="Dots")
         # Index (in the full lists) of the first point that is drawn
         self._plot_start = 0
         self._closing = False
-        # current unit (changes with the Current limit when you press Start)
+        # Display unit follows the measured current, independently of the limit.
         self.cur_div, self.cur_prefix = unit_for_limit(100)
 
         self._build_ui()
@@ -315,7 +318,7 @@ class LiveVIApp(tk.Frame):
         self.live_limit = tk.StringVar(value="100")
 
         self._field(live, "Set voltage (V)", self.live_voltage, 0, 0)
-        self._field(live, "Current limit (µA)", self.live_limit, 0, 2)
+        self.live_current_entry = self._current_field(live, self.live_limit, 0, 2)
 
         # X axis is always TIME. Choose what is drawn on the Y axis.
         self.live_y = tk.StringVar(value="Current (µA)")
@@ -367,7 +370,7 @@ class LiveVIApp(tk.Frame):
             values=["LINEAR", "DOUBLE LINEAR"],
         ).grid(row=1, column=1, padx=4, pady=6, sticky="w")
 
-        self._field(sweep, "Current limit (µA)", self.sweep_limit, 1, 2)
+        self.sweep_current_entry = self._current_field(sweep, self.sweep_limit, 1, 2)
 
         self.sweep_start_btn = ttk.Button(
             sweep, text=SWEEP_START_TEXT, style="Start.TButton",
@@ -446,6 +449,24 @@ class LiveVIApp(tk.Frame):
             reading_frame, textvariable=self.points_var,
             font=("Segoe UI", 10), foreground=MUTED,
         ).pack(side="right", padx=12, pady=4)
+
+        self.live_limit.trace_add("write", self._update_reading_unit)
+        self.sweep_limit.trace_add("write", self._update_reading_unit)
+        self.tabs.bind("<<NotebookTabChanged>>", self._update_reading_unit)
+        self._update_reading_unit()
+
+    def _update_reading_unit(self, *_):
+        variable = self.live_limit if self.tabs.index("current") == 0 else self.sweep_limit
+        try:
+            value = float(variable.get())
+            if math.isfinite(value) and value > 0:
+                self.reading_unit.set(unit_for_current(value))
+        except ValueError:
+            pass
+        unit = self.reading_unit.get()
+        text = f"-- {unit}" if self.last_current is None else current_in_unit(self.last_current, unit)
+        self.measured_current_var.set(f"Current: {text}")
+
 
     def _build_graph(self):
         graph_frame = ttk.LabelFrame(self, text="Graph")
@@ -532,8 +553,17 @@ class LiveVIApp(tk.Frame):
     # BUTTON ACTIONS (UI -> controller)
     # ========================================================
 
+    def _current_field(self, parent, variable, row, column):
+        ttk.Label(parent, text="Current limit").grid(
+            row=row, column=column, padx=4, pady=5, sticky="w")
+        entry = CurrentEntry(parent, variable)
+        entry.grid(
+            row=row, column=column + 1, padx=4, pady=5, sticky="w")
+        return entry
+
     def _set_current_unit(self, limit_text):
-        self.cur_div, self.cur_prefix = unit_for_limit(limit_text)
+        # The limit entry remains in µA. The graph selects its unit from readings.
+        pass
 
     def on_start_live(self):
         try:
@@ -610,13 +640,15 @@ class LiveVIApp(tk.Frame):
                 )
             elif name == "point":
                 self.measured_voltage_var.set(f"Voltage: {volt_text(event[1])}")
+                self.last_current = event[2]
                 self.measured_current_var.set(
-                    f"Current: {fixed_amp_text(event[2], self.cur_div, self.cur_prefix)}"
+                    f"Current: {current_in_unit(event[2], self.reading_unit.get())}"
                 )
             elif name == "reset":
+                self.last_current = None
                 self.hover.set_visible(False)
                 self.measured_voltage_var.set("Voltage: -- V")
-                self.measured_current_var.set(f"Current: -- {self.cur_prefix}A")
+                self.measured_current_var.set(f"Current: -- {self.reading_unit.get()}")
                 self.actual_interval_var.set("Actual Interval: -- ms")
                 self.actual_rate_var.set("Actual Rate: -- readings/sec")
                 self.total_readings_var.set("Total Readings: 0")
@@ -690,6 +722,14 @@ class LiveVIApp(tk.Frame):
     def _draw(self):
         c = self.ctrl
         live = c.measurement_mode != "sweep"
+        # Controller readings are in µA. Choose one scale for the plotted
+        # series so all points share the same axis unit.
+        magnitudes = [abs(v) * 1e-6 for v in c.i_values
+                      if math.isfinite(v) and abs(v) * 1e-6 < 9e37]
+        peak = max(magnitudes, default=0.0)
+        exponent = max(-15, min(9, math.floor(math.log10(peak) / 3) * 3)) if peak else -6
+        self.cur_div = 10.0 ** (exponent + 6)
+        self.cur_prefix = _PREFIX[exponent]
 
         if live:
             # Constant voltage: X = time, Y = current OR voltage
@@ -828,14 +868,14 @@ class LiveVIApp(tk.Frame):
                 f"Reading #{number}\n"
                 f"Time = {c.time_values[i]:.4f} s\n"
                 f"Voltage = {volt_text(c.v_values[i])}\n"
-                f"Current = {fixed_amp_text(c.i_values[i], self.cur_div, self.cur_prefix)}"
+                f"Current = {amp_text(c.i_values[i])}"
             )
         else:
             text = (
                 f"Point {number}\n"
                 f"Set voltage = {volt_text(c.set_values[i])}\n"
                 f"Measured voltage = {volt_text(c.v_values[i])}\n"
-                f"Measured current = {fixed_amp_text(c.i_values[i], self.cur_div, self.cur_prefix)}"
+                f"Measured current = {amp_text(c.i_values[i])}"
             )
 
         self.hover.xy = (xs[best], ys[best])
@@ -869,3 +909,6 @@ if __name__ == "__main__":
     root.protocol("WM_DELETE_WINDOW", app.close)
 
     root.mainloop()
+
+
+

@@ -1,5 +1,6 @@
 import math
 import tkinter as tk
+from window_layout import fit_window, scrollable_content
 from pathlib import Path
 from tkinter import messagebox
 
@@ -122,10 +123,13 @@ class SheetCard(tk.Frame):
             font=(FONT, 9, "bold"), anchor="w",
         ).pack(fill="x", padx=24, pady=(2, 10))
 
-        tk.Label(
+        description_label = tk.Label(
             self, text=description, bg=CARD_BG, fg=TEXT_MUTED,
             font=(FONT, 10), justify="left", anchor="nw", wraplength=230,
-        ).pack(fill="x", padx=24)
+        )
+        description_label.pack(fill="x", padx=24)
+        self.bind("<Configure>", lambda event: description_label.configure(
+            wraplength=max(80, event.width - 48)), add="+")
 
         self.button = tk.Button(
             self, text="Open  →", command=command,
@@ -230,7 +234,12 @@ def _open_page(key, title, geometry, build, cleanup, error_title):
     try:
         window.title(title)
         window.geometry(geometry)
-        app = build(window)
+        if key in ("smu", "smu_hioki"):
+            parent = scrollable_content(window, minimum_width=1000)
+        else:
+            parent = window
+        app = build(parent)
+        fit_window(window)
         page_header = getattr(app, "header", None)
         if page_header is not None:
             children = page_header.winfo_children()
@@ -334,7 +343,7 @@ def open_sheet3():
 root = tk.Tk()
 root.title("Instrument Measurement Application")
 root.geometry("1200x700")
-root.minsize(980, 600)
+root.minsize(640, 400)
 root.configure(bg=CONTENT_BG)
 
 # ---------------- top header: logo + application name (right side kept empty) ----------------
@@ -434,12 +443,31 @@ card_data = [
      PURPLE, PURPLE_DARK, open_sheet3),
 ]
 
+card_widgets = []
 for column, (badge, title, subtitle, text, color, dark, command) in enumerate(
     card_data
 ):
-    SheetCard(
+    card = SheetCard(
         cards, badge, title, subtitle, text, color, dark, command
-    ).grid(row=0, column=column, sticky="nsew", padx=12, pady=6)
+    )
+    card.grid(row=0, column=column, sticky="nsew", padx=12, pady=6)
+    card_widgets.append(card)
+
+
+def arrange_cards(event):
+    columns = 3 if event.width >= 950 else 2 if event.width >= 620 else 1
+    if getattr(cards, "columns", None) == columns:
+        return
+    cards.columns = columns
+    for index in range(3):
+        cards.columnconfigure(index, weight=1 if index < columns else 0,
+                              uniform="card" if index < columns else "")
+        cards.rowconfigure(index, weight=1 if index < (3 + columns - 1) // columns else 0)
+    for index, card in enumerate(card_widgets):
+        card.grid_configure(row=index // columns, column=index % columns)
+
+
+cards.bind("<Configure>", arrange_cards)
 
 
 def on_app_close():
@@ -451,4 +479,5 @@ def on_app_close():
 
 root.protocol("WM_DELETE_WINDOW", on_app_close)
 
+fit_window(root)
 root.mainloop()
