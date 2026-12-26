@@ -40,19 +40,24 @@ def current_in_unit(microamps, unit):
 
 class CurrentEntry(ttk.Frame):
     """Edit a limit in any supported unit; keep the controller value in µA."""
-    def __init__(self, parent, base_var, width=10):
-        super().__init__(parent)
+    def __init__(self, parent, base_var, width=10, fixed_unit=None, show_unit=True, frame_style="TFrame"):
+        super().__init__(parent, style=frame_style)
         self.base_var = base_var
-        self.unit = tk.StringVar(value="A")
+        self.fixed_unit = fixed_unit
+        self.unit = tk.StringVar(value=fixed_unit or "A")
         self.value = tk.StringVar()
         self._busy = False
-        fields = ttk.Frame(self)
+        fields = ttk.Frame(self, style=frame_style)
         fields.pack(anchor="w")
         ttk.Entry(fields, textvariable=self.value, width=width).pack(side="left")
-        ttk.Combobox(fields, textvariable=self.unit, values=list(FACTORS_UA),
-                     state="readonly", width=4).pack(side="left", padx=(3, 0))
+        if fixed_unit and show_unit:
+            ttk.Label(fields, text=fixed_unit).pack(side="left", padx=(3, 0))
+        elif not fixed_unit:
+            ttk.Combobox(fields, textvariable=self.unit, values=list(FACTORS_UA),
+                         state="readonly", width=4).pack(side="left", padx=(3, 0))
         self.preview = tk.StringVar()
-        ttk.Label(self, textvariable=self.preview).pack(anchor="w")
+        if not fixed_unit:
+            ttk.Label(self, textvariable=self.preview).pack(anchor="w")
         self._from_base()
         self.value.trace_add("write", self._to_base)
         self.unit.trace_add("write", self._change_unit)
@@ -65,7 +70,8 @@ class CurrentEntry(ttk.Frame):
         try:
             try:
                 value = float(self.base_var.get()) / FACTORS_UA[self.unit.get()]
-                self.value.set(f"{value:.12g}")
+                self.value.set(format(Decimal(f"{value:.12g}"), "f")
+                               if self.fixed_unit else f"{value:.12g}")
                 self.preview.set(display_current(float(self.base_var.get())))
             except ValueError:
                 self.value.set("")

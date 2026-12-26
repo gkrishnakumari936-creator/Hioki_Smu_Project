@@ -324,61 +324,9 @@ EXCEL_BASE_NAME = "Hioki readings"
 # ============================================================
 
 def save_excel(headers, rows, csv_path=None):
-    """
-    Save one live run as Hioki readings N.xlsx.
-    """
+    from auto_save import save_readings_excel
+    return save_readings_excel("Hioki readings", headers, rows)
 
-    number = None
-
-    if csv_path:
-        folder = Path(csv_path).parent
-        match = re.search(r"(\d+)\s*$", Path(csv_path).stem)
-
-        if match:
-            number = int(match.group(1))
-
-    else:
-        folder = Path(EXCEL_FOLDER)
-
-    folder.mkdir(parents=True, exist_ok=True)
-
-    if number is None:
-        number = 1
-
-        while (folder / f"{EXCEL_BASE_NAME} {number}.xlsx").exists():
-            number += 1
-
-    path = folder / f"{EXCEL_BASE_NAME} {number}.xlsx"
-
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Hioki readings"
-
-    sheet.append(headers)
-
-    for cell in sheet[1]:
-        cell.font = Font(bold=True)
-        cell.alignment = Alignment(horizontal="center")
-
-    for row in rows:
-        sheet.append(row)
-
-    for index, header in enumerate(headers, start=1):
-        letter = sheet.cell(row=1, column=index).column_letter
-        sheet.column_dimensions[letter].width = max(
-            14, len(str(header)) + 4
-        )
-
-    sheet.freeze_panes = "A2"
-
-    workbook.save(path)
-
-    return path
-
-
-# ============================================================
-# HIOKI WORKER
-# ============================================================
 
 class HiokiWorker(threading.Thread):
 

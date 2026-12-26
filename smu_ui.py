@@ -15,7 +15,6 @@ from smu_functionality import (
     GREEN, RED, GREY,
     MeasurementController,
 )
-
 GRAPH_FADE_WINDOW_S = 5.0
 
 
@@ -244,7 +243,7 @@ class LiveVIApp(tk.Frame):
 
         tk.Label(
             header,
-            text="Keysight B2912B  —  Voltage / Current",
+            text="IV Measurement",
             bg=HEADER, fg=HEADER_TXT,
             font=("Segoe UI", 14, "bold"),
             padx=16, pady=10,
@@ -489,7 +488,7 @@ class LiveVIApp(tk.Frame):
             style_bar, text="Line", value="Line",
             variable=self.graph_style, command=self._apply_graph_style,
         ).pack(side="left", padx=4)
-        self.fig = Figure(figsize=(10, 5.2), dpi=100, constrained_layout=True)
+        self.fig = Figure(figsize=(10, 2.2), dpi=100, constrained_layout=True)
         self.ax = self.fig.add_subplot(111)
 
         self.ax.set_title(
@@ -902,7 +901,7 @@ class LiveVIApp(tk.Frame):
 
 if __name__ == "__main__":
     root = tk.Tk()
-    root.title("Keysight B2912B — Voltage / Current")
+    root.title("IV Measurement")
     root.geometry("1400x850")
 
     app = LiveVIApp(root)

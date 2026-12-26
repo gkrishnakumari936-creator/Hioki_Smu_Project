@@ -21,6 +21,7 @@ from smu_hioki_functionality import (
     DEFAULT_STOP_VOLTAGE,
     DEFAULT_POINTS,
     DEFAULT_INTERVAL_MS,
+    MIN_CONSTANT_INTERVAL_MS,
     DEFAULT_COMPLIANCE_UA,
     GRAPH_REDRAW_S,
     GUI_POLL_MS,
@@ -117,6 +118,7 @@ def apply_theme(root):
 
     style.configure(".", background=PAGE, foreground=TEXT, font=FONT)
     style.configure("TFrame", background=PAGE)
+    style.configure("Card.TFrame", background=CARD)
     style.configure("TLabel", background=CARD, foreground=TEXT, font=FONT)
 
     # cards
@@ -255,7 +257,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
         tk.Label(
             header,
-            text="Keysight B2912B  +  Hioki IM3536",
+            text="CV Measurement",
             bg=HEADER, fg=HEADER_TXT,
             font=("Segoe UI", 14, "bold"),
             padx=16, pady=10,
@@ -280,36 +282,28 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         )
         self.hioki_disconnect_button.pack(side="left", padx=4)
 
-        # ---------------- TOP ROW: two columns ----------------
-        #   left  column : Measurement Settings  +  Sweep Control (under it)
-        #   right column : Constant Voltage
+        # Select which measurement controls are visible.
+        self.mode_var = tk.StringVar(value="Sweep")
+        self.mode_bars = []
+
         top_row = ttk.Frame(self)
-        top_row.pack(fill="x", padx=12, pady=(12, 6))
-        top_row.columnconfigure(0, weight=3)
-        top_row.columnconfigure(1, weight=2)
+        top_row.pack(fill="x", padx=12, pady=(6, 6))
+        top_row.columnconfigure(0, weight=1)
 
         left_col = ttk.Frame(top_row)
-        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
-
+        left_col.grid(row=0, column=0, sticky="ew")
         right_col = ttk.Frame(top_row)
-        right_col.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        right_col.grid(row=0, column=0, sticky="ew")
+        self.sweep_panel = left_col
+        self.constant_panel = right_col
+        right_col.grid_remove()
 
-        def arrange_columns(event):
-            narrow = event.width < 1150
-            if getattr(self, "_narrow_controls", None) == narrow:
-                return
-            self._narrow_controls = narrow
-            top_row.columnconfigure(0, weight=1 if narrow else 3)
-            top_row.columnconfigure(1, weight=0 if narrow else 2)
-            right_col.grid_configure(
-                row=1 if narrow else 0, column=0 if narrow else 1,
-                padx=0 if narrow else (6, 0), pady=(6, 0) if narrow else 0)
+        self.add_mode_selector(left_col)
 
-        top_row.bind("<Configure>", arrange_columns)
-
-        # ---------------- measurement settings (left, top) ----------------
-        settings = ttk.LabelFrame(left_col, text="Measurement Settings")
-        settings.pack(fill="x", pady=(0, 6))
+        # ---------------- sweep values and controls ----------------
+        settings = ttk.LabelFrame(left_col, text="Sweep Control")
+        settings.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        left_col.columnconfigure(0, weight=1)
 
         self.frequency_var = tk.StringVar(value=f"{DEFAULT_FREQUENCY_KHZ:.2f}")
         self.add_field(settings, "Frequency (kHz)", self.frequency_var, 0, 0)
@@ -318,7 +312,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             style="Primary.TButton"
         ).grid(row=0, column=2, padx=5)
 
-        self.start_voltage_var = tk.StringVar(value=str(DEFAULT_START_VOLTAGE))
+        self.start_voltage_var = tk.StringVar(value="0.001")
         self.add_field(settings, "Start Voltage (V)", self.start_voltage_var, 1, 0)
 
         self.stop_voltage_var = tk.StringVar(value=str(DEFAULT_STOP_VOLTAGE))
@@ -327,8 +321,15 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         self.points_var = tk.StringVar(value=str(DEFAULT_POINTS))
         self.add_field(settings, "Number of Points", self.points_var, 2, 0)
 
-        self.interval_var = tk.StringVar(value=str(DEFAULT_INTERVAL_MS))
-        self.add_field(settings, "Interval (ms)", self.interval_var, 2, 2)
+        self.compliance_var = tk.StringVar(value=str(DEFAULT_COMPLIANCE_UA))
+        ttk.Label(settings, text="Limit Compliance (mA)").grid(row=2, column=2, padx=5, pady=5)
+        self.sweep_limit_entry = CurrentEntry(settings, self.compliance_var, width=8, fixed_unit="mA", show_unit=False, frame_style="Card.TFrame")
+        self.sweep_limit_entry.grid(
+            row=2, column=3, padx=5, pady=5)
+        ttk.Button(
+            settings, text="Set Limit", command=self.set_compliance,
+            style="Primary.TButton"
+        ).grid(row=2, column=4, padx=5, pady=5)
 
         ttk.Label(settings, text="Sweep Type").grid(row=3, column=0, padx=5, pady=5)
         self.sweep_type_var = tk.StringVar(value="LINEAR")
@@ -352,9 +353,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         parameter_box.grid(row=3, column=3, padx=5)
         parameter_box.bind("<<ComboboxSelected>>", lambda event: self.update_graph())
 
-        # ---------------- sweep control (left, under settings) ----------------
-        sweep_frame = ttk.LabelFrame(left_col, text="Sweep Control")
-        sweep_frame.pack(fill="x")
+        sweep_frame = ttk.Frame(settings, style="Card.TFrame")
+        sweep_frame.grid(row=4, column=0, columnspan=5, sticky="ew", pady=(4, 0))
 
         self.start_button = ttk.Button(
             sweep_frame, text="▶ Start Sweep", command=self.start_sweep,
@@ -385,9 +385,12 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             value=False, variable=self.overlay_var,
         ).pack(side="left", padx=(16, 0))
 
-        # ---------------- constant voltage (right column, top) ----------------
-        constant_frame = ttk.LabelFrame(right_col, text="Constant Voltage")
-        constant_frame.pack(fill="x", pady=(0, 6))
+        self.add_mode_selector(right_col)
+
+        # ---------------- constant values and controls ----------------
+        constant_frame = ttk.LabelFrame(right_col, text="Constant Control")
+        constant_frame.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        right_col.columnconfigure(0, weight=1)
 
         # row 0 : Frequency + Set Frequency
         self.const_frequency_var = tk.StringVar(value=f"{DEFAULT_FREQUENCY_KHZ:.2f}")
@@ -398,24 +401,24 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         ).grid(row=0, column=2, padx=5, pady=5, sticky="ew")
 
         # row 1 : Voltage + Set Voltage   |   Limit + Set Limit
-        self.constant_voltage_var = tk.StringVar(value="0")
+        self.constant_voltage_var = tk.StringVar(value="0.001")
         self.add_field(constant_frame, "Voltage (V)", self.constant_voltage_var, 1, 0)
         ttk.Button(
             constant_frame, text="Set Voltage", command=self.set_voltage_clicked,
             style="Success.TButton"
         ).grid(row=1, column=2, padx=5, pady=5, sticky="ew")
 
-        self.compliance_var = tk.StringVar(value=str(DEFAULT_COMPLIANCE_UA))
-        ttk.Label(constant_frame, text="Current limit").grid(
+        ttk.Label(constant_frame, text="Limit Compliance (mA)").grid(
             row=1, column=3, padx=5, pady=5)
-        CurrentEntry(constant_frame, self.compliance_var, width=8).grid(
+        self.constant_limit_entry = CurrentEntry(constant_frame, self.compliance_var, width=8, fixed_unit="mA", show_unit=False, frame_style="Card.TFrame")
+        self.constant_limit_entry.grid(
             row=1, column=4, padx=5, pady=5)
         ttk.Button(
             constant_frame, text="Set Limit", command=self.set_compliance,
             style="Primary.TButton"
         ).grid(row=1, column=5, padx=5, pady=5, sticky="ew")
 
-        self.const_interval_var = tk.StringVar(value=str(DEFAULT_INTERVAL_MS))
+        self.const_interval_var = tk.StringVar(value=str(MIN_CONSTANT_INTERVAL_MS))
         self.add_field(constant_frame, "Interval (ms)", self.const_interval_var, 2, 0)
 
         ttk.Label(constant_frame, text="Graph Parameter").grid(
@@ -431,9 +434,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         const_parameter_box.grid(row=2, column=4, padx=5, pady=5)
         const_parameter_box.bind("<<ComboboxSelected>>", lambda event: self.update_graph())
 
-        # ---------------- constant control (right column, under it) ----------------
-        const_control = ttk.LabelFrame(right_col, text="Constant Control")
-        const_control.pack(fill="x")
+        const_control = ttk.Frame(constant_frame, style="Card.TFrame")
+        const_control.grid(row=3, column=0, columnspan=6, sticky="ew", pady=(4, 0))
 
         self.const_start_button = ttk.Button(
             const_control, text="▶ Start Constant", command=self.start_constant,
@@ -516,10 +518,11 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             variable=self.graph_style, command=self.apply_graph_style,
         ).pack(side="left", padx=4)
 
-        self.figure = Figure(figsize=(8, 5), dpi=100, constrained_layout=True)
+        self.figure = Figure(figsize=(8, 2.2), dpi=100, constrained_layout=True)
         self.ax = self.figure.add_subplot(111)     # LEFT  Y axis -> Cs
         self.ax2 = self.ax.twinx()                 # RIGHT Y axis -> Cp
         self._last_draw = 0.0
+        self._graph_dirty = False
 
         self.ax.set_xlabel("Voltage (V)", fontsize=11)
         self.ax.set_ylabel(f"Cs ({CAP_UNIT})", fontsize=11, color=RUN_COLORS[0][0])
@@ -596,10 +599,53 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             except tk.TclError:
                 pass
 
+    def add_mode_selector(self, parent):
+        heading = ttk.LabelFrame(parent, text="Measurement Settings")
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        bar = ttk.Frame(heading, style="Card.TFrame")
+        bar.pack(fill="x", padx=5, pady=5)
+        self.mode_bars.append(bar)
+        ttk.Label(bar, text="Measurement Mode").pack(side="left", padx=(0, 10))
+        selector = ttk.Combobox(
+            bar, textvariable=self.mode_var, values=("Sweep", "Constant"),
+            state="readonly", width=14
+        )
+        selector.pack(side="left")
+        selector.bind("<<ComboboxSelected>>", lambda event: self.show_measurement_mode())
+
+    def show_measurement_mode(self):
+        if self.running_sweep:
+            return
+        mode = self.mode_var.get()
+        graph_mode = "SWEEP" if mode == "Sweep" else "CONSTANT"
+        if mode == "Sweep":
+            self.constant_panel.grid_remove()
+            self.sweep_panel.grid()
+        else:
+            self.sweep_panel.grid_remove()
+            self.constant_panel.grid()
+
+        if self.runs and self.graph_mode != graph_mode:
+            had_readings = any(run["voltages"] for run in self.runs)
+            self.remove_all_runs()
+            self.live_var.set("V = ---     Cs = ---     Cp = ---")
+            self.point_status_var.set("Readings: 0")
+            self.set_axes_mode(graph_mode)
+            self.update_graph()
+            if had_readings:
+                self.status_var.set(f"{mode} mode selected. Graph cleared.")
+                self.after_idle(lambda: messagebox.showinfo(
+                    "Graph Cleared",
+                    f"Previous graph cleared. {mode} mode is ready for a new measurement.",
+                    parent=self.winfo_toplevel()))
+        else:
+            self.set_axes_mode(graph_mode)
+            self.update_graph()
+
     def lock_for(self, mode):
-        """mode "SWEEP"    -> Constant boxes are greyed out
-           mode "CONSTANT" -> Measurement Settings + Sweep Control are greyed out
-           mode None       -> everything is usable again"""
+        """Lock the mode selector and inactive controls during a run."""
+        for bar in self.mode_bars:
+            self.set_enabled(bar, mode is None)
         if mode == "SWEEP":
             self.set_enabled(self.constant_frame, False)
             self.set_enabled(self.const_control, False)
@@ -613,6 +659,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
     def set_const_frequency(self):
         """Set Frequency button of the Constant Voltage box."""
+        if self.validate_constant_field("frequency") is None:
+            return
         self.frequency_var.set(self.const_frequency_var.get())
         self.set_frequency()
     # ========================================================
@@ -769,8 +817,11 @@ class Sheet2App(Sheet2Logic, tk.Frame):
     # ========================================================
 
     def process_gui(self):
+        # Yield regularly so Tk can paint even when readings arrive faster
+        # than the GUI can consume them.
+        batch_end = time.perf_counter() + 0.020
         try:
-            while True:
+            while time.perf_counter() < batch_end:
                 try:
                     item = self.gui_results.get_nowait()
                 except queue.Empty:
@@ -799,25 +850,44 @@ class Sheet2App(Sheet2Logic, tk.Frame):
                 elif kind == "points":
                     self.point_status_var.set(item[1])
                 elif kind == "error":
-                    messagebox.showerror("Sweep Error", item[1])
+                    self.pending_run_error = item[1]
                 elif kind == "saved":
-                    show_saved_popup(self, item[1])
+                    # Show the save dialog after the final graph redraw.
+                    self.pending_saved_path = item[1]
                 elif kind == "finished":
                     self.start_button.config(state="normal")
                     self.const_start_button.config(state="normal")
                     self.stop_button.config(state="normal")
                     self.lock_for(None)      # unlock every section
                     self.update_graph()      # final, complete redraw
+                    self.canvas.draw()
+                    saved_path = getattr(self, "pending_saved_path", None)
+                    self.pending_saved_path = None
+                    if saved_path:
+                        self.after_idle(lambda path=saved_path: show_saved_popup(self, path))
+                    error = getattr(self, "pending_run_error", None)
+                    self.pending_run_error = None
+                    if error:
+                        self.after_idle(lambda message=error: messagebox.showerror(
+                            "Sweep Error", message, parent=self.winfo_toplevel()))
+
+            now = time.perf_counter()
+            if self._graph_dirty and now - self._last_draw >= GRAPH_REDRAW_S:
+                self._graph_dirty = False
+                self._last_draw = now
+                self.update_graph()
 
         except Exception as e:
             print("GUI polling error:", e)
 
         try:
-            self.after(GUI_POLL_MS, self.process_gui)
+            delay = GUI_POLL_MS if self.gui_results.empty() else 10
+            self.after(delay, self.process_gui)
         except tk.TclError:
             pass
 
     def connect_hioki(self):
+        self.applied_compliance_ua = None
         import ipaddress
         smu_ip = self.smu_ip_entry.get().strip()
         hioki_ip = self.hioki_ip_entry.get().strip()
@@ -881,6 +951,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         if self.running_sweep or getattr(self, "constant_running", False):
             messagebox.showwarning("Measurement running", "Stop the measurement before disconnecting Hioki.", parent=self)
             return
+        self.applied_compliance_ua = None
         self.hioki_disconnect_button.config(state="disabled")
         self.status_var.set("Disconnecting SMU and returning Hioki to local control...")
         self._disconnect_results = (queue.Queue(), queue.Queue())
@@ -912,7 +983,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
     # ADD MEASUREMENT  (called from process_gui, main thread)
     # ========================================================
 
-    def add_measurement(self, point, voltage, frequency, cs_pf, cp_pf):
+    def add_measurement(self, point, voltage, frequency, cs_pf, cp_pf, timestamp=None):
 
         cs_ok = is_valid_pf(cs_pf)
         cp_ok = is_valid_pf(cp_pf)
@@ -925,7 +996,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             run = self.runs[-1]
             if run["time_origin"] is None:
                 run["time_origin"] = now
-            x = now - run["time_origin"]
+            x = timestamp if timestamp is not None else now - run["time_origin"]
         else:
             x = float(voltage)
         self.voltages.append(x)
@@ -942,7 +1013,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
                 f"{cs_pf:.4f}" if cs_ok else INVALID_TEXT,
                 f"{cp_pf:.4f}" if cp_ok else INVALID_TEXT,
             ),
-            tags=("odd" if len(self.tree.get_children()) % 2 else "even",),
+            tags=("odd" if point % 2 else "even",),
         )
         self.tree.see(item)
 
@@ -953,12 +1024,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             f"Cs = {cs_text}     Cp = {cp_text}"
         )
 
-        # Redraw the graph only every GRAPH_REDRAW_S (the final redraw
-        # happens when the sweep finishes), so drawing never slows reading.
-        now = time.perf_counter()
-        if now - self._last_draw >= GRAPH_REDRAW_S:
-            self._last_draw = now
-            self.update_graph()
+        # Draw once per GUI batch, at the configured refresh rate.
+        self._graph_dirty = True
 
     # ========================================================
     # UPDATE GRAPH
@@ -1059,7 +1126,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
                 (max(run["voltages"]) for run in self.runs if run["voltages"]),
                 default=max(all_x_shown),
             )
-            self.ax.set_xlim(0.0, max(GRAPH_FADE_WINDOW_S, xmax))
+            self.ax.set_xlim(0.0, max(0.01, xmax * 1.05))
         elif self.sweep_range:
             self.ax.set_xlim(*self.sweep_range)
         elif any_points:
@@ -1102,7 +1169,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 def open_sheet2(parent):
 
     window = tk.Toplevel(parent)
-    window.title("Sheet 2 - Keysight SMU + Hioki")
+    window.title("CV Measurement")
     fit_window(window)
 
     sheet2 = Sheet2App(window)

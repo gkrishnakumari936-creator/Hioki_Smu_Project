@@ -3,6 +3,7 @@ import threading
 import queue
 import time
 import math
+from decimal import Decimal
 import re
 
 from tkinter import messagebox
@@ -37,6 +38,7 @@ DEFAULT_START_VOLTAGE = 0.0
 DEFAULT_STOP_VOLTAGE = 5.0
 DEFAULT_POINTS = 400
 DEFAULT_INTERVAL_MS = 20       # wait after each voltage step (settling)
+MIN_CONSTANT_INTERVAL_MS = 500
 DEFAULT_COMPLIANCE_UA = 100.0  
 
 HIOKI_SPEED = "FAST"
@@ -78,6 +80,32 @@ INVALID_TEXT = "---"
 # ============================================================
 # HELPERS
 # ============================================================
+
+def format_decimal(value):
+    """Display instrument values without scientific notation or fixed rounding."""
+    text = format(Decimal(str(value)), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def format_compliance(amps):
+    """Format an SMU readback in A using a readable current prefix."""
+    value = Decimal(str(amps))
+    magnitude = abs(value)
+    if magnitude >= Decimal("1e-3"):
+        factor, unit = Decimal("1e3"), "mA"
+    elif magnitude >= Decimal("1e-7"):
+        factor, unit = Decimal("1e6"), "µA"
+    elif magnitude >= Decimal("1e-10"):
+        factor, unit = Decimal("1e9"), "nA"
+    else:
+        factor, unit = Decimal("1e12"), "pA"
+    number = format_decimal(value * factor)
+    places = {"µA": 6, "nA": 4}.get(unit, 0)
+    if places:
+        whole, _, fraction = number.partition(".")
+        number = whole + "." + fraction.ljust(places, "0")
+    return f"{number} {unit}"
+
 
 def extract_numbers(text):  #It separates numbers from text so we can use those numbers in calculations or further processing.
     pattern = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][-+]?\d+)?"
@@ -343,17 +371,18 @@ class SMUWorker(SocketInstrument):
                 actual_compliance_a = float(readback)
                 actual_compliance_ua = actual_compliance_a * 1.0e6
 
-                if actual_compliance_a <= 0:
+                if not math.isfinite(actual_compliance_a) or actual_compliance_a <= 0:
                     raise RuntimeError(
                         "B2912B returned an invalid compliance value: "
                         f"{actual_compliance_a} A"
                     )
 
                 self.current_compliance_ua = actual_compliance_ua
+                self.last_compliance_readback_a = readback
 
                 print(
                     f"SMU current compliance successfully set: "
-                    f"{actual_compliance_ua:.6g} uA"
+                    f"{format_decimal(actual_compliance_ua / 1000)} mA"
                 )
 
                 return actual_compliance_ua
@@ -438,6 +467,26 @@ class SMUWorker(SocketInstrument):
             _, voltage, result_queue = command
             self.reply(result_queue, lambda: (self.set_voltage(voltage), voltage)[1])
 
+        elif name == "read_compliance":
+            _, result_queue = command
+
+            def read_compliance():
+                if not self.connected:
+                    raise RuntimeError("SMU disconnected.")
+                self.write(":SENS1:CURR:PROT?")
+                return float(self.read_response().strip()) * 1.0e6
+
+            self.reply(result_queue, read_compliance)
+
+        elif name == "set_compliance_readback":
+            _, compliance_ua, result_queue = command
+
+            def set_and_read_compliance():
+                actual_ua = self.set_compliance(compliance_ua)
+                return actual_ua, self.last_compliance_readback_a
+
+            self.reply(result_queue, set_and_read_compliance)
+
         elif name == "set_compliance":
             _, compliance_ua, result_queue = command
             self.reply(
@@ -511,6 +560,7 @@ class HiokiWorker(SocketInstrument):
 
             self.write(":REM")
             self.configure()
+            self.set_connection_settings()
             return True
         except Exception as e:
             print("Hioki connection error:", e)
@@ -596,6 +646,35 @@ class HiokiWorker(SocketInstrument):
         self.clear_input()
         time.sleep(0.10)
         print("Hioki ready")
+
+    def set_connection_settings(self):
+        # Settings shown on the Hioki BASIC and Rdc screens.
+        commands = [
+            ":FREQuency 1000",
+            ":LEVel V",
+            ":LEVel:VOLTage 1.000",
+            ":LIMiter OFF",
+            ":DCBias OFF",
+            ":TRIGger INTernal",
+            ":RANGe 9",
+            ":RANGe:AUTO ON",
+            ":SPEEd FAST",
+            ":AVERaging OFF",
+            ":TRIGger:DELay 0",
+            ":SSOurce OFF",
+            ":DCResistance:ADJust ON",
+            ":DCResistance:DCDelay 0.0000",
+            ":DCResistance:ADJDelay 0.0030",
+            ":DCResistance:LFRequency 60",
+            ":DCResistance:RANGe 4",
+            ":DCResistance:RANGe:AUTO ON",
+            ":DCResistance:SPEEd FAST",
+            ":DCResistance:AVERaging OFF",
+        ]
+        for command in commands:
+            self.write(command)
+        self.write("*OPC?")
+        self.read_response()
 
     def set_frequency(self, frequency_khz):
         frequency_khz = float(frequency_khz)
@@ -734,6 +813,38 @@ class HiokiWorker(SocketInstrument):
 
 class Sheet2Logic:
 
+    def read_constant_value(self, field):
+        fields = {
+            "frequency": (self.const_frequency_var, 0.004, 8000.0,
+                          "Frequency must be between 4 Hz and 8 MHz (0.004 to 8000 kHz)."),
+            "voltage": (self.constant_voltage_var, 0.001, 40.0,
+                        "Voltage must be between 1 mV and 40 V (0.001 to 40 V)."),
+            "compliance": (self.compliance_var, 0.001, 100000.0,
+                           "Limit compliance must be between 0.000001 mA (1 nA) and 100 mA."),
+            "sweep_frequency": (self.frequency_var, 0.004, 8000.0,
+                                "Frequency must be between 4 Hz and 8 MHz (0.004 to 8000 kHz)."),
+            "start_voltage": (self.start_voltage_var, 0.001, 40.0,
+                              "Start voltage must be between 1 mV and 40 V (0.001 to 40 V)."),
+            "stop_voltage": (self.stop_voltage_var, 0.001, 40.0,
+                             "Stop voltage must be between 1 mV and 40 V (0.001 to 40 V)."),
+        }
+        variable, minimum, maximum, message = fields[field]
+        try:
+            value = float(variable.get())
+        except ValueError:
+            raise ValueError(message) from None
+        if not math.isfinite(value) or not minimum <= value <= maximum:
+            raise ValueError(message)
+        return value
+
+    def validate_constant_field(self, field):
+        try:
+            return self.read_constant_value(field)
+        except ValueError as error:
+            messagebox.showerror("Invalid Measurement Setting", str(error),
+                                 parent=self.winfo_toplevel())
+            return None
+
     # ========================================================
     # LOGIC STATE + WORKERS
     # ========================================================
@@ -760,6 +871,7 @@ class Sheet2Logic:
         self.const_lock = None     
         self.run_t0 = 0.0          
         self.restart_pending = False
+        self.applied_compliance_ua = None
 
         # ---------------- queues ----------------
         self.gui_results = queue.Queue()          # worker thread -> GUI
@@ -818,12 +930,8 @@ class Sheet2Logic:
     # ========================================================
 
     def set_frequency(self):
-        try:
-            frequency = float(self.frequency_var.get())
-            if frequency <= 0:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror("Invalid Frequency", "Enter a valid frequency in kHz.")
+        frequency = self.validate_constant_field("sweep_frequency")
+        if frequency is None:
             return
         if self.running_sweep:
             messagebox.showwarning(
@@ -844,12 +952,12 @@ class Sheet2Logic:
 
         result_queue = queue.Queue()
         self.hioki_worker.commands.put(("set_frequency", frequency, result_queue))
-        self.status_var.set(f"Setting Hioki frequency to {frequency:.2f} kHz...")
+        self.status_var.set(f"Setting Hioki frequency to {format_decimal(frequency)} kHz...")
 
         def done(result):
             if result[0] == "OK":
                 self.frequency_khz = frequency
-                self.status_var.set(f"Hioki frequency = {frequency:.2f} kHz")
+                self.status_var.set(f"Hioki frequency = {format_decimal(frequency)} kHz")
             else:
                 messagebox.showerror("Hioki Frequency Error", result[1])
 
@@ -867,16 +975,14 @@ class Sheet2Logic:
             self.point_status_var.set("Readings: 0")
             self.update_graph()
             self.status_var.set(
-                f"Hioki frequency = {frequency:.2f} kHz  -  old graph cleared")
+                f"Hioki frequency = {format_decimal(frequency)} kHz  -  old graph cleared")
 
     def change_voltage_live(self):
         if self.restart_pending:
             return
 
-        try:
-            voltage = float(self.constant_voltage_var.get())
-        except ValueError:
-            messagebox.showerror("Invalid Voltage", "Enter a valid voltage in V.")
+        voltage = self.validate_constant_field("voltage")
+        if voltage is None:
             return
 
         if self.runs:
@@ -903,10 +1009,8 @@ class Sheet2Logic:
 
 
     def set_voltage_clicked(self):
-        try:
-            float(self.constant_voltage_var.get())
-        except ValueError:
-            messagebox.showerror("Invalid Voltage", "Enter a valid voltage in V.")
+        voltage = self.validate_constant_field("voltage")
+        if voltage is None:
             return
 
         if self.running_sweep:
@@ -921,20 +1025,14 @@ class Sheet2Logic:
 
 
     def change_limit_live(self):
-        try:
-            compliance_ua = float(self.compliance_var.get())
-            if compliance_ua <= 0:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror(
-                "Invalid Compliance",
-                "Enter a positive current compliance value in uA.")
+        compliance_ua = self.validate_constant_field("compliance")
+        if compliance_ua is None:
             return
 
         if self.restart_pending:
             return
         if self.const_lock and math.isclose(self.const_lock[1], compliance_ua, rel_tol=1e-9):
-            self.status_var.set(f"Limit is already {compliance_ua:g} uA")
+            self.status_var.set(f"Limit is already {format_decimal(compliance_ua / 1000)} mA")
             return
 
         self.restart_pending = True
@@ -951,15 +1049,8 @@ class Sheet2Logic:
                 messagebox.showwarning("Sweep Running", "Stop the sweep first.")
             return
 
-        try:
-            compliance_ua = float(self.compliance_var.get())
-            if compliance_ua <= 0:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror(
-                "Invalid Compliance",
-                "Enter a positive current compliance value in uA."
-            )
+        compliance_ua = self.validate_constant_field("compliance")
+        if compliance_ua is None:
             return
 
         other = busy_other("SMU", PAGE_OWNER)
@@ -971,27 +1062,22 @@ class Sheet2Logic:
             )
             return
 
+        self.applied_compliance_ua = None
         result_queue = queue.Queue()
         self.smu_worker.commands.put(
-            ("set_compliance", compliance_ua, result_queue)
+            ("set_compliance_readback", compliance_ua, result_queue)
         )
         self.status_var.set(
-            f"Setting current compliance to {compliance_ua:.6g} uA..."
+            f"Setting current compliance to {format_decimal(compliance_ua / 1000)} mA..."
         )
 
         def done(result):
             if result[0] == "OK":
-                actual_compliance_ua = float(result[1])
-
-                # Show the value that was actually read back from the SMU.
-                self.compliance_var.set(
-                    f"{actual_compliance_ua:.6g}"
-                )
-
+                actual_compliance_ua, readback_a = result[1]
+                self.applied_compliance_ua = float(actual_compliance_ua)
+                self.requested_compliance_ua = compliance_ua
                 self.status_var.set(
-                    f"Current compliance = "
-                    f"{actual_compliance_ua:.6g} uA"
-                )
+                    f"Current compliance = {format_compliance(readback_a)}")
             else:
                 messagebox.showerror(
                     "SMU Compliance Error",
@@ -1011,16 +1097,11 @@ class Sheet2Logic:
                 messagebox.showwarning("Sweep Running", "Stop the sweep first.")
             return
 
-        try:
-            voltage = float(self.constant_voltage_var.get())
-            compliance_ua = float(self.compliance_var.get())
-            if compliance_ua <= 0:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror(
-                "Invalid Setting",
-                "Enter valid Voltage and positive Compliance (uA)."
-            )
+        voltage = self.validate_constant_field("voltage")
+        if voltage is None:
+            return
+        compliance_ua = self.validate_constant_field("compliance")
+        if compliance_ua is None:
             return
 
         # Only ONE page can use the SMU at a time
@@ -1038,7 +1119,7 @@ class Sheet2Logic:
             ("set_compliance", compliance_ua, compliance_queue)
         )
         self.status_var.set(
-            f"Setting compliance {compliance_ua:.6g} uA..."
+            f"Setting compliance {format_decimal(compliance_ua / 1000)} mA..."
         )
 
         def compliance_done(result):
@@ -1047,6 +1128,7 @@ class Sheet2Logic:
                 messagebox.showerror("SMU Compliance Error", result[1])
                 return
 
+            applied_limit_ua = float(result[1])
             voltage_queue = queue.Queue()
             self.smu_worker.commands.put(("set_voltage", voltage, voltage_queue))
             self.status_var.set(
@@ -1066,7 +1148,7 @@ class Sheet2Logic:
                     if out[0] == "OK":
                         self.status_var.set(
                             f"Constant voltage ON: {voltage:.6g} V "
-                            f"(compliance {compliance_ua:.6g} uA)"
+                            f"(compliance {format_compliance(Decimal(str(applied_limit_ua)) * Decimal('1e-6'))})"
                         )
                     else:
                         release("SMU", PAGE_OWNER)
@@ -1177,12 +1259,12 @@ class Sheet2Logic:
             return
 
         try:
-            start = float(self.start_voltage_var.get())
-            stop = float(self.stop_voltage_var.get())
+            start = self.read_constant_value("start_voltage")
+            stop = self.read_constant_value("stop_voltage")
             points = int(self.points_var.get())
-            interval_ms = float(self.interval_var.get())
-            compliance_ua = float(self.compliance_var.get())
-            frequency = float(self.frequency_var.get())
+            interval_ms = DEFAULT_INTERVAL_MS
+            compliance_ua = self.read_constant_value("compliance")
+            frequency = self.read_constant_value("sweep_frequency")
 
             if points < 1:
                 raise ValueError("Points must be at least 1.")
@@ -1196,6 +1278,17 @@ class Sheet2Logic:
         except ValueError as e:
             messagebox.showerror("Invalid Sweep Settings", str(e))
             return
+
+        if (self.applied_compliance_ua is None or not math.isclose(
+                compliance_ua, getattr(self, "requested_compliance_ua", None),
+                rel_tol=1e-6, abs_tol=1e-12)):
+            messagebox.showwarning(
+                "Set Limit Compliance",
+                "Enter a valid limit compliance and click Set Limit before starting.",
+                parent=self.winfo_toplevel())
+            return
+
+        compliance_ua = self.applied_compliance_ua
 
         sweep_type = self.sweep_type_var.get()
         self.selected_parameter = self.parameter_var.get()
@@ -1252,7 +1345,8 @@ class Sheet2Logic:
         # ---------------- CSV ----------------
         try:
             self.recorder.start(
-                ["Point", "Voltage (V)", "Frequency (kHz)", "Cs (pF)", "Cp (pF)"]
+                ["Point", "Voltage (V)", "Frequency (kHz)", "Cs (pF)", "Cp (pF)", "Limit Compliance (mA)"],
+                excel_base="SMU_HIOKI readings"
             )
         except Exception as e:
             release(["SMU", "Hioki"], PAGE_OWNER)
@@ -1290,8 +1384,8 @@ class Sheet2Logic:
         self.lock_for("SWEEP")             # grey out the Constant boxes
         self.point_status_var.set(f"Points: 0 / {points}")
         self.status_var.set(
-            f"Starting sweep at {frequency:g} kHz...  "
-            f"Compliance = {compliance_ua:.6g} uA"
+            f"Starting sweep at {format_decimal(frequency)} kHz...  "
+            f"Compliance = {format_decimal(compliance_ua / 1000)} mA"
             + ("   (drawn over the previous graph)" if overlay else "")
         )
         self.update_graph()
@@ -1371,21 +1465,23 @@ class Sheet2Logic:
                 raise RuntimeError(f"Hioki frequency error: {result[1]}")
 
             self.frequency_khz = frequency_khz
-            put(("status", f"Hioki frequency = {frequency_khz:g} kHz"))
+            put(("status", f"Hioki frequency = {format_decimal(frequency_khz)} kHz"))
 
-            # ---------------- set current compliance ----------------
+            # Verify the explicitly applied limit without changing it.
             compliance_queue = queue.Queue()
-            self.smu_worker.commands.put(
-                ("set_compliance", compliance_ua, compliance_queue)
-            )
+            self.smu_worker.commands.put(("read_compliance", compliance_queue))
             result = self.wait_queue(compliance_queue, SMU_TIMEOUT + 2.0)
 
             if self.stop_requested:
                 return
             if result[0] != "OK":
-                raise RuntimeError(
-                    f"SMU compliance error: {result[1]}"
-                )
+                raise RuntimeError(f"SMU compliance readback error: {result[1]}")
+            if not math.isclose(float(result[1]), compliance_ua,
+                                rel_tol=1e-6, abs_tol=1e-12):
+                self.applied_compliance_ua = None
+                raise RuntimeError("Current limit changed on the SMU. Click Set Limit again.")
+
+            compliance_ua = float(result[1])
 
             # ---------------- output ON ----------------
             output_queue = queue.Queue()
@@ -1408,7 +1504,8 @@ class Sheet2Logic:
 
                 put(("status",
                      f"Measuring point {point_number} / {total_points} at "
-                     f"{voltage:.9g} V  ({frequency_khz:g} kHz)"))
+                     f"{voltage:.9g} V  ({format_decimal(frequency_khz)} kHz)  "
+                     f"Limit Compliance = {format_compliance(Decimal(str(compliance_ua)) * Decimal('1e-6'))}"))
 
                 # --- set the bias voltage ---
                 smu_queue = queue.Queue()
@@ -1468,6 +1565,7 @@ class Sheet2Logic:
                         frequency,
                         cs_pf if is_valid_pf(cs_pf) else INVALID_TEXT,
                         cp_pf if is_valid_pf(cp_pf) else INVALID_TEXT,
+                        compliance_ua / 1000,
                     ])
                 except Exception as e:
                     print("CSV add error:", e)
@@ -1507,11 +1605,11 @@ class Sheet2Logic:
                 pass
 
             try:
-                saved_path = self.recorder.finish()
+                saved_path = self.recorder.finish_excel("SMU_HIOKI readings")
                 if saved_path:
                     put(("saved", saved_path))
             except Exception as e:
-                print("CSV finish error:", e)
+                put(("error", f"Excel save failed: {e}. Temporary CSV is retained in the readings folder."))
 
             # both instruments are free again for the other pages
             release(["SMU", "Hioki"], PAGE_OWNER)
@@ -1531,9 +1629,9 @@ class Sheet2Logic:
             return
 
         try:
-            voltage = float(self.constant_voltage_var.get())
-            frequency = float(self.const_frequency_var.get())
-            compliance_ua = float(self.compliance_var.get())
+            voltage = self.read_constant_value("voltage")
+            frequency = self.read_constant_value("frequency")
+            compliance_ua = self.read_constant_value("compliance")
             # Constant Control has its own interval field; the shared interval
             # belongs to the voltage sweep controls.
             interval_ms = float(self.const_interval_var.get())
@@ -1541,8 +1639,8 @@ class Sheet2Logic:
                 raise ValueError("Compliance must be greater than 0 uA.")
             if frequency <= 0:
                 raise ValueError("Frequency must be greater than 0 kHz.")
-            if interval_ms < 0:
-                raise ValueError("Interval cannot be negative.")
+            if not math.isfinite(interval_ms) or interval_ms < MIN_CONSTANT_INTERVAL_MS:
+                raise ValueError("Minimum constant interval is 500 ms.")
         except ValueError as e:
             messagebox.showerror("Invalid Constant Settings",
                                  str(e) or "Enter valid numbers.")
@@ -1596,7 +1694,8 @@ class Sheet2Logic:
 
         try:
             self.recorder.start(["Point", "Time (s)", "Voltage (V)",
-                                 "Frequency (kHz)", "Cs (pF)", "Cp (pF)"])
+                                 "Frequency (kHz)", "Cs (pF)", "Cp (pF)", "Limit Compliance (mA)"],
+                                excel_base="SMU_HIOKI readings")
         except Exception as e:
             release(["SMU", "Hioki"], PAGE_OWNER)
             messagebox.showerror("Recorder Error", str(e))
@@ -1613,7 +1712,7 @@ class Sheet2Logic:
             "compliance_ua": compliance_ua,
             "interval_ms": interval_ms,
         }
-        self.new_run(frequency, run_settings, tag=f"{frequency:g} kHz")
+        self.new_run(frequency, run_settings, tag=f"{format_decimal(frequency)} kHz")
 
         for q in (self.hioki_measurements, self.gui_results):
             while True:
@@ -1628,7 +1727,7 @@ class Sheet2Logic:
         self.const_start_button.config(state="disabled")
         self.lock_for("CONSTANT")        
         self.point_status_var.set("Readings: 0")
-        self.status_var.set(f"Starting constant {voltage:g} V at {frequency:g} kHz...")
+        self.status_var.set(f"Starting constant {voltage:g} V at {format_decimal(frequency)} kHz...")
         self.update_graph()
 
         self.sweep_thread = threading.Thread(
@@ -1663,19 +1762,31 @@ class Sheet2Logic:
                 (self.smu_worker,   ("output_on",),                    SMU_TIMEOUT,         "SMU output ON failed"),
             )
             for worker, command, timeout, what in steps:
-                if self._send(worker, command, timeout, what) is None:
+                result = self._send(worker, command, timeout, what)
+                if result is None:
                     return
+                if command[0] == "set_compliance":
+                    compliance_ua = float(result[1])
 
             self.frequency_khz = frequency_khz
-            put(("status", f"Constant {voltage:g} V at {frequency_khz:g} kHz "
-                        f"- a new frequency can be overlaid on the graph"))
+            put(("status", f"Constant {voltage:g} V at {format_decimal(frequency_khz)} kHz  "
+                        f"Limit Compliance = {format_compliance(Decimal(str(compliance_ua)) * Decimal('1e-6'))}"))
 
             self.sleep_interruptible(FIRST_POINT_SETTLE_S)
             self.run_t0 = time.perf_counter()      # time zero of this line
 
             point = 0
+            slot = 1
             while not self.stop_requested:
+                # Schedule against the run start so measurement time does not
+                # accumulate as an extra delay after every reading.
+                deadline = self.run_t0 + slot * interval_s
+                self.sleep_interruptible(max(0.0, deadline - time.perf_counter()))
+                if self.stop_requested:
+                    break
                 point += 1
+                # Record the actual request time for both CSV and graph.
+                t = time.perf_counter() - self.run_t0
                 self.hioki_worker.commands.put(("measure_once", voltage, point))
                 m = self.wait_queue(
                     self.hioki_measurements,
@@ -1687,22 +1798,25 @@ class Sheet2Logic:
                     raise RuntimeError(f"Hioki point {m[2]} error: {m[1]}")
 
                 _, v, cs_pf, cp_pf, freq = m
-                t = time.perf_counter() - self.run_t0
                 completed += 1
 
                 try:
                     self.recorder.add([
-                        point, f"{t:.3f}", v, freq,
+                        point, f"{t:.9f}", v, freq,
                         cs_pf if is_valid_pf(cs_pf) else INVALID_TEXT,
                         cp_pf if is_valid_pf(cp_pf) else INVALID_TEXT,
+                        compliance_ua / 1000,
                     ])
                 except Exception as e:
                     print("CSV add error:", e)
 
-                put(("measurement", point, v, freq, cs_pf, cp_pf))
+                put(("measurement", point, v, freq, cs_pf, cp_pf, t))
                 put(("points", f"Readings: {completed}   t = {t:.1f} s"))
 
-                self.sleep_interruptible(interval_s)
+                # Skip elapsed slots if the instrument could not keep up.
+                # Never invent readings or issue catch-up measurements.
+                elapsed = time.perf_counter() - self.run_t0
+                slot = max(slot + 1, math.floor(elapsed / interval_s) + 1)
 
             put(("status", f"Constant {voltage:g} V stopped: {completed} readings"))
 
@@ -1719,11 +1833,11 @@ class Sheet2Logic:
             except Exception:
                 pass
             try:
-                saved_path = self.recorder.finish()
+                saved_path = self.recorder.finish_excel("SMU_HIOKI readings")
                 if saved_path:
                     put(("saved", saved_path))
             except Exception as e:
-                print("CSV finish error:", e)
+                put(("error", f"Excel save failed: {e}. Temporary CSV is retained in the readings folder."))
 
             release(["SMU", "Hioki"], PAGE_OWNER)
             self.running_sweep = False

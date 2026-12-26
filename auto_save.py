@@ -18,6 +18,54 @@ DEFAULT_EXCEL_BASE = "Hioki readings"
 
 
 # ============================================================
+READINGS_FOLDERS = {
+    "Hioki readings": "Hioki",
+    "SMU readings": "SMU",
+    "SMU_HIOKI readings": "SMU_HIOKI",
+}
+
+
+def readings_folder(excel_base):
+    folder = READINGS_DIR / READINGS_FOLDERS[excel_base]
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def save_readings_excel(excel_base, headers, rows):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment
+    from openpyxl.utils import get_column_letter
+
+    folder = readings_folder(excel_base)
+    number = 1
+    while (folder / f"{excel_base} {number}.xlsx").exists():
+        number += 1
+    path = folder / f"{excel_base} {number}.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = excel_base
+    sheet.append(list(headers))
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+        cell.alignment = Alignment(horizontal="center")
+    for row in rows:
+        sheet.append(list(row))
+    for index, header in enumerate(headers, 1):
+        sheet.column_dimensions[get_column_letter(index)].width = max(14, len(str(header)) + 4)
+    sheet.freeze_panes = "A2"
+    workbook.save(path)
+    return path
+
+
+def csv_cell(value):
+    try:
+        number = float(value)
+        if not __import__("math").isfinite(number):
+            return value
+        return int(number) if number.is_integer() and abs(number) < 1e15 else number
+    except (ValueError, OverflowError):
+        return value
+
 # READING RECORDER
 # ============================================================
 # The CSV is only a TEMPORARY live auto-save (so nothing is lost
@@ -38,46 +86,12 @@ class ReadingRecorder:
 
     @staticmethod
     def next_path(excel_base=DEFAULT_EXCEL_BASE):
-        """
-        Next free number, looking at BOTH the temporary CSV files
-        and the saved Excel files of this page.
-        (Needed because the CSV is deleted after the Excel is saved.)
-        """
-
-        # Create Downloads/ELMACK_Readings automatically
-        READINGS_DIR.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-
-        highest = 0
-
-        # reading1.csv, reading2.csv, ...
-        for f in READINGS_DIR.glob("reading*.csv"):
-
-            m = re.fullmatch(
-                r"reading(\d+)\.csv",
-                f.name,
-                re.IGNORECASE
-            )
-
-            if m:
-                highest = max(highest, int(m.group(1)))
-
-        # <excel_base> 1.xlsx, <excel_base> 2.xlsx, ...
-        pattern = re.compile(
-            rf"{re.escape(excel_base)}\s+(\d+)\.xlsx",
-            re.IGNORECASE
-        )
-
-        for f in READINGS_DIR.glob("*.xlsx"):
-
-            m = pattern.fullmatch(f.name)
-
-            if m:
-                highest = max(highest, int(m.group(1)))
-
-        return READINGS_DIR / f"reading{highest + 1}.csv"
+        folder = readings_folder(excel_base)
+        number = 1
+        while ((folder / f"reading{number}.csv").exists()
+               or (folder / f"{excel_base} {number}.xlsx").exists()):
+            number += 1
+        return folder / f"reading{number}.csv"
 
     # --------------------------------------------------------
     # Start recording
@@ -141,6 +155,18 @@ class ReadingRecorder:
 
     # --------------------------------------------------------
     # Finish recording
+    def finish_excel(self, excel_base):
+        path = self.finish()
+        if path is None:
+            return None
+        with path.open("r", newline="", encoding="utf-8") as source:
+            reader = csv.reader(source)
+            headers = next(reader)
+            excel_path = save_readings_excel(
+                excel_base, headers, ([csv_cell(value) for value in row] for row in reader)
+            )
+        remove_csv(path)
+        return excel_path
     # --------------------------------------------------------
 
     def finish(self):

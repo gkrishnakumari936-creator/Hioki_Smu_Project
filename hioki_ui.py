@@ -239,14 +239,14 @@ def apply_theme(root, style):
 
 class HiokiApp:
 
-    def __init__(self, root):
+    def __init__(self, root, embedded=False):
 
         self.root = root
-
-        self.root.title("Hioki IM3536 - Live Measurement")
-        fit_window(self.root)
-
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.embedded = embedded
+        if not embedded:
+            self.root.title("RLC Measurement")
+            fit_window(self.root)
+            self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.content = scrollable_content(self.root, minimum_width=1100)
 
         # QUEUE
@@ -402,7 +402,7 @@ class HiokiApp:
 
         tk.Label(
             header,
-            text="Hioki IM3536  |  Live Measurement",
+            text="RLC Measurement",
             bg=HEADER, fg=HEADER_TXT,
             font=("Segoe UI", 14, "bold"),
             padx=16, pady=10
@@ -418,7 +418,7 @@ class HiokiApp:
 
         control_frame = ttk.LabelFrame(
             row1,
-            text="Hioki IM3536 Controls",
+            text="RLC Measurement Controls",
             padding=10
         )
 
@@ -652,7 +652,7 @@ class HiokiApp:
             readings_frame,
             columns=columns,
             show="headings",
-            height=6
+            height=3
         )
 
         self.readings_tree.heading("no", text="No.")
@@ -704,7 +704,7 @@ class HiokiApp:
         ).pack(side="left", padx=4)
 
         self.figure = Figure(
-            figsize=(10, 4.5),
+            figsize=(10, 2.2),
             dpi=100,
             constrained_layout=True
         )
@@ -1165,6 +1165,7 @@ class HiokiApp:
         self.excel_headers = (
             ["No.", "Time (ms)", "Gap (ms)", "Frequency (kHz)"]
             + [label_of(names[k]) for k in self.enabled_slots]
+            + ["Limit Compliance (mA)"]
         )
 
         self.excel_rows = []
@@ -1172,6 +1173,7 @@ class HiokiApp:
         self.recorder.start(
             ["No.", "Time (ms)", "Gap (ms)", "Frequency (kHz)"]
             + [f"Value {k + 1} ({names[k]})" for k in self.enabled_slots]
+            + ["Limit Compliance (mA)"]
         )
 
         self.live_running = True
@@ -1491,6 +1493,7 @@ class HiokiApp:
                 self.worker.frequency_khz,
             ]
             + [raw[k] for k in self.enabled_slots]
+            + ["N/A (no SMU)"]
         )
 
         # EXCEL ROW (shown units)
@@ -1503,6 +1506,7 @@ class HiokiApp:
                 self.worker.frequency_khz,
             ]
             + [scaled[k] for k in self.enabled_slots]
+            + ["N/A (no SMU)"]
         )
 
         # LIVE VALUE DISPLAY (the two parameters on the graph)
@@ -1703,10 +1707,11 @@ class HiokiApp:
         except Exception:
             pass
 
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
+        if not self.embedded:
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
 
 
 # ============================================================

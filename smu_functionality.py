@@ -5,6 +5,7 @@ import socket
 import threading
 import time
 from pathlib import Path
+from auto_save import save_readings_excel
 
 from openpyxl import Workbook
 from openpyxl.styles import Font, Alignment
@@ -43,12 +44,12 @@ LIVE_DISPLAY_POINTS = 1000
 
 EXCEL_FOLDER = "readings"
 
-LIVE_EXCEL_NAME = "SMU voltage"
-LIVE_EXCEL_HEADERS = ["No.", "Time (s)", "Voltage (V)", "Current (µA)"]
+LIVE_EXCEL_NAME = "SMU readings"
+LIVE_EXCEL_HEADERS = ["No.", "Time (s)", "Voltage (V)", "Current (µA)", "Limit Compliance (mA)"]
 
-SWEEP_EXCEL_NAME = "SMU sweep"
+SWEEP_EXCEL_NAME = "SMU readings"
 SWEEP_EXCEL_HEADERS = [
-    "No.", "Time (s)", "Set Voltage (V)", "Measured Voltage (V)", "Current (µA)"
+    "No.", "Time (s)", "Set Voltage (V)", "Measured Voltage (V)", "Current (µA)", "Limit Compliance (mA)"
 ]
 
 
@@ -391,37 +392,8 @@ def print_timing_report(title, durations_ms, first_start, last_end): #Print how 
     print()
 
 
-def save_excel(base_name, headers, rows): #Save readings as '<base_name> N.xlsx' in the readings folder.
-    folder = Path(EXCEL_FOLDER)
-    folder.mkdir(parents=True, exist_ok=True)
-
-    number = 1
-    while (folder / f"{base_name} {number}.xlsx").exists():
-        number += 1
-
-    path = folder / f"{base_name} {number}.xlsx"
-
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = base_name
-
-    sheet.append(headers)
-    for cell in sheet[1]:
-        cell.font = Font(bold=True)
-        cell.alignment = Alignment(horizontal="center")
-
-    for row in rows:
-        sheet.append(row)
-
-    for index, header in enumerate(headers, start=1):
-        sheet.column_dimensions[get_column_letter(index)].width = max(
-            14, len(str(header)) + 4
-        )
-
-    sheet.freeze_panes = "A2"
-
-    workbook.save(path)
-    return path
+def save_excel(base_name, headers, rows):
+    return save_readings_excel(base_name, headers, rows)
 
 
 def build_sweep_values(start, stop, points, sweep_type): # To generate a list of voltage values for the selected sweep type (Linear or Double Linear) before sending them to the SMU.
@@ -664,6 +636,7 @@ class MeasurementController:
                             round(t, 6),
                             voltage,
                             current,
+                            self.run_limit_ma,
                         ]
                     )
 
@@ -681,6 +654,7 @@ class MeasurementController:
                             set_voltage,
                             voltage,
                             current,
+                            self.run_limit_ma,
                         ]
                     )
 
@@ -867,6 +841,7 @@ class MeasurementController:
                 "Stop it there first."
             )
 
+        self.run_limit_ma = limit / 1000
         self._begin("live")
 
         self.run_thread = threading.Thread(
@@ -962,6 +937,7 @@ class MeasurementController:
                 "Stop it there first."
             )
 
+        self.run_limit_ma = limit / 1000
         self._begin("sweep", total=len(values))
 
         self.run_thread = threading.Thread(

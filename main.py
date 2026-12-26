@@ -2,7 +2,7 @@ import math
 import tkinter as tk
 from window_layout import fit_window, scrollable_content
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 
 # ------------------------------------------------------------
@@ -93,391 +93,200 @@ def load_logo(max_w, max_h):
 # CARD WIDGET
 # ============================================================
 
-class SheetCard(tk.Frame):
-    """A clickable card: coloured top strip, badge, text, Open button."""
-
-    def __init__(self, parent, badge, title, subtitle, description,
-                 color, color_dark, command):
-        super().__init__(
-            parent, bg=CARD_BG, cursor="hand2",
-            highlightthickness=2, highlightbackground=BORDER,
-            highlightcolor=BORDER,
-        )
-        self.color = color
-        self.command = command
-
-        tk.Frame(self, bg=color, height=6).pack(fill="x")
-
-        tk.Label(
-            self, text=badge, bg=color, fg="white",
-            font=(FONT, 12, "bold"), padx=14, pady=6,
-        ).pack(anchor="w", padx=24, pady=(26, 14))
-
-        tk.Label(
-            self, text=title, bg=CARD_BG, fg=TEXT_DARK,
-            font=(FONT, 16, "bold"), anchor="w",
-        ).pack(fill="x", padx=24)
-
-        tk.Label(
-            self, text=subtitle.upper(), bg=CARD_BG, fg=color,
-            font=(FONT, 9, "bold"), anchor="w",
-        ).pack(fill="x", padx=24, pady=(2, 10))
-
-        description_label = tk.Label(
-            self, text=description, bg=CARD_BG, fg=TEXT_MUTED,
-            font=(FONT, 10), justify="left", anchor="nw", wraplength=230,
-        )
-        description_label.pack(fill="x", padx=24)
-        self.bind("<Configure>", lambda event: description_label.configure(
-            wraplength=max(80, event.width - 48)), add="+")
-
-        self.button = tk.Button(
-            self, text="Open  →", command=command,
-            bg=color, fg="white", activebackground=color_dark,
-            activeforeground="white", relief="flat", bd=0,
-            font=(FONT, 11, "bold"), cursor="hand2", padx=22, pady=9,
-        )
-        self.button.pack(anchor="w", padx=24, pady=(22, 26), side="bottom")
-
-        self._bind_all(self)
-
-    def _bind_all(self, widget):
-        widget.bind("<Enter>", self._on_enter, add="+")
-        widget.bind("<Leave>", self._on_leave, add="+")
-
-        if widget is not self.button:
-            widget.bind("<Button-1>", lambda _e: self.command(), add="+")
-
-        for child in widget.winfo_children():
-            self._bind_all(child)
-
-    def _on_enter(self, _event=None):
-        self.config(highlightbackground=self.color)
-
-    def _on_leave(self, _event=None):
-        # Ignore "leave" events caused by moving onto a child widget
-        x, y = self.winfo_pointerxy()
-        widget = self.winfo_containing(x, y)
-        if widget is not None and str(widget).startswith(str(self)):
-            return
-        self.config(highlightbackground=BORDER)
-
-
-# ============================================================
-# OPEN THE SHEETS
-# ------------------------------------------------------------
-# Each instrument page provides its own Connect and Disconnect controls.
-# ============================================================
-
-PAGES = {}      # page key -> {"window": Toplevel, "cleanup": function}
-
-
-def _close_page(key):
-    """Stop the page's workers and connections, then close its window."""
-    page = PAGES.pop(key, None)
-
-    if page is None:
-        return
-
-    try:
-        page["cleanup"]()
-    except Exception as exc:
-        print("Page cleanup warning:", exc)
-
-    try:
-        page["window"].destroy()
-    except Exception:
-        pass
-
-    try:
-        root.deiconify()
-        root.lift()
-        root.focus_force()
-    except Exception:
-        pass
-
-
-def _back_to_main(key):
-    """Hide an instrument page while keeping its workers and connection alive."""
-    page = PAGES.get(key)
-    if page is None:
-        return
-
-    try:
-        page["window"].withdraw()
-        root.deiconify()
-        root.lift()
-        root.focus_force()
-    except Exception:
-        pass
-
-
-def _open_page(key, title, geometry, build, cleanup, error_title):
-    page = PAGES.get(key)
-
-    # This page is already open -> just bring it to the front
-    if page is not None:
-        try:
-            if page["window"].winfo_exists():
-                root.withdraw()
-                page["window"].deiconify()
-                page["window"].lift()
-                page["window"].focus_force()
-                return
-        except Exception:
-            pass
-
-        PAGES.pop(key, None)
-
-    window = tk.Toplevel(root)
-
-    try:
-        window.title(title)
-        window.geometry(geometry)
-        if key in ("smu", "smu_hioki"):
-            parent = scrollable_content(window, minimum_width=1000)
-        else:
-            parent = window
-        app = build(parent)
-        fit_window(window)
-        page_header = getattr(app, "header", None)
-        if page_header is not None:
-            children = page_header.winfo_children()
-            back_button = tk.Button(
-                page_header,
-                text="← Back",
-                command=lambda: _back_to_main(key),
-                bg=SIDEBAR_BG,
-                fg=SIDEBAR_TEXT,
-                activebackground=SIDEBAR_BG,
-                activeforeground=SIDEBAR_TEXT,
-                relief="flat",
-                borderwidth=0,
-                cursor="hand2",
-                font=(FONT, 10, "bold"),
-                padx=12,
-                pady=8,
-            )
-            if children:
-                back_button.pack(side="left", before=children[0], padx=(8, 0))
-            else:
-                back_button.pack(side="left", padx=(8, 0))
-    except Exception as exc:
-        try:
-            window.destroy()
-        except Exception:
-            pass
-        messagebox.showerror(error_title, str(exc), parent=root)
-        return
-
-    PAGES[key] = {"window": window, "cleanup": lambda: cleanup(app)}
-    window.protocol("WM_DELETE_WINDOW", lambda: _close_page(key))
-    root.withdraw()
-
-
-
-def _cleanup_hioki(app):
-    """Stop the Hioki page's worker (without closing the connection)."""
-    for name in ("close", "on_close", "shutdown"):
-        method = getattr(app, name, None)
-        if callable(method):
-            method()
-            return
-
-    for worker_name in ("worker", "hioki_worker"):
-        worker = getattr(app, worker_name, None)
-        if worker is not None and hasattr(worker, "shutdown"):
-            worker.shutdown()
-            return
-
-
-def open_sheet1():
-    try:
-        import hioki_ui
-    except Exception as exc:
-        messagebox.showerror("Could not open Hioki", str(exc), parent=root)
-        return
-
-    _open_page(
-        "hioki", "Hioki IM3536 - LCR Meter", "1100x700",
-        lambda w: hioki_ui.HiokiApp(w),
-        _cleanup_hioki,
-        "Could not open Hioki",
-    )
-
-
-def open_sheet2():
-    try:
-        import smu_ui
-    except Exception as exc:
-        messagebox.showerror("Could not open SMU", str(exc), parent=root)
-        return
-
-    _open_page(
-        "smu", "Keysight B2912B - Source Measure Unit", "1250x800",
-        lambda w: smu_ui.LiveVIApp(w),
-        lambda app: app.close(),
-        "Could not open SMU",
-    )
-
-
-def open_sheet3():
-    try:
-        import smu_hioki_ui
-    except Exception as exc:
-        messagebox.showerror("Could not open SMU + Hioki", str(exc), parent=root)
-        return
-
-    _open_page(
-        "smu_hioki", "Keysight B2912B SMU + Hioki IM3536 LCR Meter", "1250x800",
-        lambda w: smu_hioki_ui.Sheet2App(w),
-        lambda app: app.shutdown_logic(),
-        "Could not open SMU + Hioki",
-    )
-
-
-# ============================================================
-# MAIN WINDOW
-# ============================================================
-
+# Single-window measurement views
 root = tk.Tk()
-root.title("Instrument Measurement Application")
+root.title("Instrument Measurement Suite")
 root.geometry("1200x700")
 root.minsize(640, 400)
 root.configure(bg=CONTENT_BG)
 
-# ---------------- top header: logo + application name (right side kept empty) ----------------
-header = tk.Frame(root, bg=SIDEBAR_BG, height=96)
+header = tk.Frame(root, bg=SIDEBAR_BG)
 header.pack(side="top", fill="x")
-header.pack_propagate(False)
-
-# left: logo + application name
-header_left = tk.Frame(header, bg=SIDEBAR_BG)
-header_left.pack(side="left", fill="y", padx=(28, 0))
-
-logo_panel = tk.Frame(header_left, bg="white")
-logo_panel.pack(side="left", pady=10)
-
-logo_image = load_logo(150, 56)
-
+logo_image = load_logo(120, 48)
 if logo_image is not None:
-    root.logo_image = logo_image          # keep a reference (else it vanishes)
-    tk.Label(logo_panel, image=logo_image, bg="white").pack(padx=8, pady=5)
+    root.logo_image = logo_image
+    tk.Label(header, image=logo_image, bg="white").pack(side="left", padx=16, pady=8)
 
-    try:
-        root.iconphoto(True, logo_image)  # same logo as the window icon
-    except Exception:
-        pass
-else:
-    # No logo found -> neat text badge instead
-    tk.Label(
-        logo_panel, text="IM", bg="white", fg=SIDEBAR_BG,
-        font=(FONT, 22, "bold"),
-    ).pack(padx=16, pady=8)
+tk.Label(header, text="Instrument Measurement Suite", bg=SIDEBAR_BG,
+         fg=SIDEBAR_TEXT, font=(FONT, 16, "bold")).pack(side="left", padx=12, pady=10)
+tk.Frame(root, bg=ACCENT, height=3).pack(fill="x")
+host = tk.Frame(root, bg=CONTENT_BG)
+host.pack(fill="both", expand=True)
 
-tk.Label(
-    header_left, text="Instrument Measurement Suite",
-    bg=SIDEBAR_BG, fg=SIDEBAR_TEXT, font=(FONT, 22, "bold"),
-).pack(side="left", padx=(22, 0))
+selection = tk.StringVar(root, value="CV Measurement")
+SELECTOR_BG = "#EAF1F5"
+SELECTOR_MUTED = "#466174"
+selector = tk.Frame(host, bg=SELECTOR_BG)
+selector.pack(fill="both", expand=True)
 
-# right: EMPTY on purpose - reserved for the customer's logo
-customer_logo_area = tk.Frame(header, bg=SIDEBAR_BG)
-customer_logo_area.pack(side="right", fill="y", padx=28)
+# Subtle background details scale with the available window.
+decoration = tk.Canvas(selector, bg=SELECTOR_BG, highlightthickness=0, bd=0)
+decoration.place(x=0, y=0, relwidth=1, relheight=1)
+def draw_background(event):
+    decoration.delete("detail")
+    w, h = event.width, event.height
+    for offset in range(0, 220, 22):
+        decoration.create_arc(w - 300 + offset, -260 + offset,
+                              w + 220 - offset, 260 - offset,
+                              start=180, extent=90, style="arc",
+                              outline="#D2E1E9", width=2, tags="detail")
+    decoration.create_line(0, h - 3, w, h - 3, fill="#9CBCC7", width=3, tags="detail")
 
+decoration.bind("<Configure>", draw_background)
+shell = tk.Frame(selector, bg=SELECTOR_BG)
+shell.place(relx=0.5, rely=0.10, anchor="n")
+workspace_heading = tk.Frame(shell, bg=SELECTOR_BG)
+heading_row = tk.Frame(workspace_heading, bg=SELECTOR_BG)
+heading_row.pack(fill="x")
+eyebrow = tk.Label(heading_row, text="Measurement Workspace", bg=SELECTOR_BG,
+                   fg="#126B68", font=(FONT, 26, "bold"))
+eyebrow.pack(side="left", anchor="w")
+option_row = tk.Frame(heading_row, bg=SELECTOR_BG)
+option_row.pack(side="right", anchor="e")
+intro = tk.Frame(shell, bg=SELECTOR_BG)
+hero_title = tk.Label(intro, text="CV Measurement", bg=SELECTOR_BG, fg="#173449",
+                      font=(FONT, 32, "bold"), justify="left")
+hero_title.pack(anchor="w")
+intro_description = tk.Label(intro, bg=SELECTOR_BG, fg=SELECTOR_MUTED,
+                             font=(FONT, 13), justify="left", wraplength=600)
+intro_description.pack(anchor="w", pady=(12, 28))
+tk.Label(option_row, text="Measurement type", bg=SELECTOR_BG, fg="#173449",
+         font=(FONT, 12, "bold")).pack(side="left", padx=(0, 12))
+tk.Frame(workspace_heading, bg="#C0D2DD", height=2).pack(fill="x", pady=(12, 22))
+selector_style = ttk.Style(root)
+selector_style.configure("Selector.TCombobox", font=(FONT, 12), padding=9)
+dropdown = ttk.Combobox(option_row, textvariable=selection, state="readonly",
+                        style="Selector.TCombobox", width=25,
+                        values=("CV Measurement", "IV Measurement", "RLC Measurement"))
+dropdown.pack(side="left")
 
-def set_customer_logo(file_name):
-    """Future use: show the customer's logo (a file inside the images folder)
-    on the right side of the header, e.g.  set_customer_logo("customer.png")"""
-    path = IMAGE_DIR / file_name
-    try:
-        from PIL import Image, ImageTk
-        image = Image.open(path).convert("RGBA")
-        resample = getattr(Image, "Resampling", Image).LANCZOS
-        image.thumbnail((150, 56), resample)
-        photo = ImageTk.PhotoImage(image)
-    except ImportError:
-        photo = tk.PhotoImage(file=str(path))
-
-    root.customer_logo_image = photo      # keep a reference
-    panel = tk.Frame(customer_logo_area, bg="white")
-    panel.pack(pady=14)
-    tk.Label(panel, image=photo, bg="white").pack(padx=12, pady=8)
-
-
-# thin accent line under the header
-tk.Frame(root, bg=ACCENT, height=3).pack(side="top", fill="x")
-
-# ---------------- main content (cards) ----------------
-content = tk.Frame(root, bg=CONTENT_BG)
-content.pack(side="top", fill="both", expand=True)
-
-tk.Label(
-    content, text="Select an instrument", bg=CONTENT_BG,
-    fg=TEXT_DARK, font=(FONT, 24, "bold"), anchor="w",
-).pack(fill="x", padx=48, pady=(40, 4))
-
-tk.Label(
-    content, text="Choose the instrument or setup you want to work with.",
-    bg=CONTENT_BG, fg=TEXT_MUTED, font=(FONT, 11), anchor="w",
-).pack(fill="x", padx=48)
-
-cards = tk.Frame(content, bg=CONTENT_BG)
-cards.pack(fill="both", expand=True, padx=36, pady=(34, 20))
-
-for column in range(3):
-    cards.columnconfigure(column, weight=1, uniform="card")
-cards.rowconfigure(0, weight=1)
-
-card_data = [
-    ("LCR", "Hioki IM3536", "LCR Meter",
-     "Measure inductance (L), capacitance (C) and resistance (R) "
-     "with the Hioki IM3536 LCR Meter.",
-     BLUE, BLUE_DARK, open_sheet1),
-    ("SMU", "Keysight B2912B", "Source Measure Unit",
-     "Constant-voltage live reading and voltage sweep (I–V curve) "
-     "with automatic Excel saving.",
-     TEAL, TEAL_DARK, open_sheet2),
-    ("SMU + LCR", "SMU + Hioki", "Source Measure Unit + LCR Meter",
-     "Keysight B2912B Source Measure Unit and Hioki IM3536 LCR Meter "
-     "used together in one combined measurement.",
-     PURPLE, PURPLE_DARK, open_sheet3),
-]
-
-card_widgets = []
-for column, (badge, title, subtitle, text, color, dark, command) in enumerate(
-    card_data
-):
-    card = SheetCard(
-        cards, badge, title, subtitle, text, color, dark, command
-    )
-    card.grid(row=0, column=column, sticky="nsew", padx=12, pady=6)
-    card_widgets.append(card)
-
-
-def arrange_cards(event):
-    columns = 3 if event.width >= 950 else 2 if event.width >= 620 else 1
-    if getattr(cards, "columns", None) == columns:
-        return
-    cards.columns = columns
-    for index in range(3):
-        cards.columnconfigure(index, weight=1 if index < columns else 0,
-                              uniform="card" if index < columns else "")
-        cards.rowconfigure(index, weight=1 if index < (3 + columns - 1) // columns else 0)
-    for index, card in enumerate(card_widgets):
-        card.grid_configure(row=index // columns, column=index % columns)
+SELECTOR_CARD = "#F7FAFC"
+SELECTOR_CARD_TEXT = "#173449"
+card_details = {
+    "CV Measurement": ("SMU + LCR", "SOURCE MEASURE UNIT + LCR METER",
+                       "Keysight source measure unit and Hioki LCR meter used together for combined measurements.",
+                       PURPLE, PURPLE_DARK),
+    "IV Measurement": ("SMU", "SOURCE MEASURE UNIT",
+                       "Monitor current at a fixed voltage or sweep the voltage to measure the current–voltage (I–V) curve.",
+                       TEAL, TEAL_DARK),
+    "RLC Measurement": ("LCR", "LCR METER",
+                        "Measure inductance, capacitance and resistance using the Hioki LCR meter.",
+                        BLUE, BLUE_DARK),
+}
+card = tk.Frame(shell, bg=SELECTOR_CARD, highlightbackground="#C3D4DF", highlightthickness=1)
+stripe = tk.Frame(card, bg=PURPLE, height=7)
+stripe.pack(side="top", fill="x")
+card_body = tk.Frame(card, bg=SELECTOR_CARD)
+card_body.pack(fill="both", expand=True, padx=28, pady=24)
+tk.Label(card_body, text="SELECTED MEASUREMENT", bg=SELECTOR_CARD, fg=SELECTOR_MUTED,
+         font=(FONT, 10, "bold")).pack(anchor="w", pady=(0, 14))
+badge = tk.Label(card_body, bg=PURPLE, fg="white", font=(FONT, 13, "bold"),
+                 padx=16, pady=7)
+badge.pack(anchor="w", pady=(0, 12))
+card_title = tk.Label(card_body, bg=SELECTOR_CARD, fg=SELECTOR_CARD_TEXT,
+                      font=(FONT, 21, "bold"), justify="left")
+card_title.pack(anchor="w")
+card_subtitle = tk.Label(card_body, bg=SELECTOR_CARD, font=(FONT, 10, "bold"),
+                         justify="left", wraplength=600)
+card_subtitle.pack(anchor="w", pady=(5, 10))
+card_description = tk.Label(card_body, bg=SELECTOR_CARD, fg=SELECTOR_MUTED,
+                            font=(FONT, 12), wraplength=600, justify="left")
+card_description.pack(anchor="w", pady=(0, 20))
+open_button = tk.Button(card_body, text="Open measurement  →", fg="white",
+                        activeforeground="white", cursor="hand2", relief="flat",
+                        font=(FONT, 11, "bold"), padx=18, pady=10,
+                        command=lambda: show_measurement(selection.get()))
+open_button.pack(anchor="w")
 
 
-cards.bind("<Configure>", arrange_cards)
+def arrange_selector(event):
+    width = min(1150, max(530, event.width - 80))
+    shell.place_configure(width=width, rely=0.06 if event.height < 650 else 0.10,
+                          anchor="n")
+    shell.columnconfigure(0, weight=1)
+    workspace_heading.grid(row=0, column=0, sticky="ew")
+    intro.grid(row=1, column=0, sticky="ew", pady=(0, 22))
+    card.grid(row=2, column=0, sticky="ew")
 
 
-def on_app_close():
-    for key in list(PAGES):
-        _close_page(key)
+def update_card(_event=None):
+    badge_text, subtitle, description, color, dark = card_details[selection.get()]
+    hero_title.configure(text="Choose a measurement")
+    intro_description.configure(text="Choose a measurement type to view its details and open the controls.")
+    eyebrow.configure(text="Measurement Workspace", fg="#126B68")
+    stripe.configure(bg=color)
+    badge.configure(text=badge_text, bg=color)
+    card_title.configure(text=selection.get())
+    card_subtitle.configure(text=subtitle, fg=dark)
+    card_description.configure(text=description)
+    open_button.configure(bg=dark, activebackground=color)
 
+
+selector.bind("<Configure>", arrange_selector)
+back_button = tk.Button(header, text="← Back to measurements", command=lambda: show_selector(),
+                        relief="flat", bg=ACCENT, fg=SIDEBAR_BG, font=(FONT, 10, "bold"),
+                        padx=12, pady=6)
+page_host = tk.Frame(host, bg=CONTENT_BG)
+views = {}
+active_view = None
+
+def create_view(name, frame):
+    if name == "CV Measurement":
+        import smu_hioki_ui
+        parent = scrollable_content(frame, minimum_width=1000)
+        app = smu_hioki_ui.Sheet2App(parent)
+        return app, app.shutdown_logic
+    if name == "IV Measurement":
+        import smu_ui
+        parent = scrollable_content(frame, minimum_width=1000)
+        app = smu_ui.LiveVIApp(parent)
+        return app, app.ctrl.shutdown
+    import hioki_ui
+    app = hioki_ui.HiokiApp(frame, embedded=True)
+    return app, lambda: app.close()
+
+
+def show_selector():
+    global active_view
+    if active_view:
+        views[active_view][0].pack_forget()
+    active_view = None
+    back_button.pack_forget()
+    page_host.pack_forget()
+    selector.pack(fill="both", expand=True)
+
+
+def show_measurement(name):
+    global active_view
+    if name not in views:
+        frame = tk.Frame(page_host, bg=CONTENT_BG)
+        try:
+            app, cleanup = create_view(name, frame)
+        except Exception as exc:
+            frame.destroy()
+            messagebox.showerror("Could not open measurement", str(exc), parent=root)
+            return
+        views[name] = (frame, app, cleanup)
+    if active_view:
+        views[active_view][0].pack_forget()
+    selector.pack_forget()
+    back_button.pack(side="right", padx=18, pady=8)
+    page_host.pack(fill="both", expand=True)
+    views[name][0].pack(fill="both", expand=True)
+    active_view = name
+
+def close_application():
+    for frame, app, cleanup in views.values():
+        try:
+            cleanup()
+        except Exception as exc:
+            print("Measurement cleanup warning:", exc)
     root.destroy()
 
 
-root.protocol("WM_DELETE_WINDOW", on_app_close)
+dropdown.bind("<<ComboboxSelected>>", update_card)
 
+update_card()
+root.protocol("WM_DELETE_WINDOW", close_application)
 fit_window(root)
 root.mainloop()
