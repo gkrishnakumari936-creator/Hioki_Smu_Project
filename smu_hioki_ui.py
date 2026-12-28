@@ -250,6 +250,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         apply_theme(self.winfo_toplevel())
         self.configure(bg=PAGE)
 
+
         # ---------------- header bar ----------------
         header = tk.Frame(self, bg=HEADER)
         self.header = header
@@ -496,6 +497,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
         # ---------------- graph ----------------
         graph_frame = ttk.LabelFrame(self, text="Cs / Cp vs Voltage")
+        self.graph_frame = graph_frame
         graph_frame.pack(fill="both", expand=True, padx=12, pady=6)
 
         # Dots shows markers with connecting lines; Line hides the markers.
@@ -518,7 +520,8 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             variable=self.graph_style, command=self.apply_graph_style,
         ).pack(side="left", padx=4)
 
-        self.figure = Figure(figsize=(8, 2.2), dpi=100, constrained_layout=True)
+        self.figure = Figure(figsize=(8, 4), dpi=100)
+        self.figure.subplots_adjust(left=0.12, right=0.88, bottom=0.20, top=0.87)
         self.ax = self.figure.add_subplot(111)     # LEFT  Y axis -> Cs
         self.ax2 = self.ax.twinx()                 # RIGHT Y axis -> Cp
         self._last_draw = 0.0
@@ -540,14 +543,74 @@ class Sheet2App(Sheet2Logic, tk.Frame):
 
         # Show pF ticks to match the instrument and the results table.
         for axis in (self.ax, self.ax2):
-            axis.yaxis.set_major_locator(MaxNLocator(nbins=14))
+            axis.yaxis.set_major_locator(MaxNLocator(nbins=6))
             axis.yaxis.set_major_formatter(FuncFormatter(pf_tick))
 
         # The Cs / Cp lines are created per sweep in new_run(), so every
         # frequency gets its own pair of lines on this same graph.
 
+        # Keep the legend outside the axes. Its width may grow with overlays,
+        # but its height stays fixed and the curves retain the full plot area.
+        legend_frame = ttk.Frame(graph_frame)
+        legend_frame.pack(fill="x", padx=8)
+        legend_height = max(24, round(24 * self.winfo_fpixels("1i") / 96.0))
+        self.legend_canvas = tk.Canvas(
+            legend_frame, height=legend_height, bg=CARD, highlightthickness=0
+        )
+        self.legend_canvas.pack(fill="x")
+        self.legend_canvas.bind(
+            "<ButtonPress-1>", lambda event: self.legend_canvas.scan_mark(event.x, event.y)
+        )
+        self.legend_canvas.bind(
+            "<B1-Motion>", lambda event: self.legend_canvas.scan_dragto(event.x, event.y, gain=1)
+        )
+        self._legend_signature = None
         self.canvas = FigureCanvasTkAgg(self.figure, master=graph_frame)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        def fit_graph_to_canvas(event=None):
+            # TkAgg resizes the figure with the widget. Adapt only the plot
+            # margins and tick density to the actual available pixels.
+            widget = self.canvas.get_tk_widget()
+            width = event.width if event is not None else widget.winfo_width()
+            height = event.height if event is not None else widget.winfo_height()
+            if width < 100 or height < 80:
+                return
+            scale = self.winfo_fpixels("1i") / 96.0
+            left = min(0.30, 88 * scale / width)
+            right = 1 - min(0.30, 88 * scale / width)
+            bottom = min(0.35, 50 * scale / height)
+            top = 1 - min(0.25, 36 * scale / height)
+            self.figure.subplots_adjust(left=left, right=right, bottom=bottom, top=top)
+            for axis in (self.ax, self.ax2):
+                axis.yaxis.set_major_locator(MaxNLocator(
+                    nbins=max(2, min(8, int(height * (top - bottom) / (24 * scale))))
+                ))
+                axis.tick_params(axis="y", labelsize=9)
+            self.ax.tick_params(axis="x", labelsize=9)
+            self.canvas.draw_idle()
+
+        self.canvas.mpl_connect("resize_event", fit_graph_to_canvas)
+
+        # Some Tk versions report a new scale only after a display change.
+        # Refit if the reported scale changes while this page is open.
+        last_scale = self.winfo_fpixels("1i")
+
+        def check_display_scale():
+            nonlocal last_scale
+            current_scale = self.winfo_fpixels("1i")
+            if not math.isclose(current_scale, last_scale, rel_tol=0.01):
+                last_scale = current_scale
+                fit_graph_to_canvas()
+            self._scale_check_id = self.after(1500, check_display_scale)
+
+        self._scale_check_id = self.after(1500, check_display_scale)
+
+        def stop_scale_check(event):
+            if event.widget is self:
+                self.after_cancel(self._scale_check_id)
+
+        self.bind("<Destroy>", stop_scale_check, add="+")
 
         # Hover tooltip (on the top axis so no line hides it)
         self.hover = self.ax2.annotate(
@@ -672,17 +735,18 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         tag = tag or f"{frequency_khz:g} kHz"
         index = len(self.runs)
         cs_color, cp_color = RUN_COLORS[index % len(RUN_COLORS)]
+        line_style = ("-", "--", "-.", ":")[index % 4]
 
         # Cs = clear line on top, Cp = wide faint line underneath,
         # so both stay visible even when they overlap.
         cs_line, = self.ax.plot(           # Cs -> LEFT axis
             [], [], color=cs_color, marker="None", markersize=3.0,
-            linewidth=1.25, linestyle="-",
+            linewidth=1.25, linestyle=line_style,
             label=f"Cs  {tag}",
         )
         cp_line, = self.ax2.plot(          # Cp -> RIGHT axis
             [], [], color=cp_color, marker="None", markersize=3.0,
-            linewidth=1.25, linestyle="-",
+            linewidth=1.25, linestyle=line_style,
             label=f"Cp  {tag}",
         )
         cs_points = self.ax.scatter([], [], s=8, marker="o", color=cs_color, zorder=3)
@@ -1143,11 +1207,29 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             if show_cp:
                 handles.append(run["cp_line"])
 
-        old_legend = self.ax2.get_legend()
-        if handles:
-            self.ax2.legend(handles=handles, loc="best")
-        elif old_legend is not None:
-            old_legend.remove()
+        signature = tuple(
+            (line.get_label(), line.get_color(), line.get_linestyle())
+            for line in handles
+        )
+        if signature != self._legend_signature:
+            self._legend_signature = signature
+            self.legend_canvas.delete("all")
+            center_y = int(self.legend_canvas.cget("height")) / 2
+            x_pos = 8
+            dashes = {"--": (5, 3), "-.": (5, 2, 1, 2), ":": (1, 3)}
+            for label, color, style in signature:
+                options = {"dash": dashes[style]} if style in dashes else {}
+                self.legend_canvas.create_line(
+                    x_pos, center_y, x_pos + 22, center_y,
+                    fill=color, width=2, **options
+                )
+                item = self.legend_canvas.create_text(
+                    x_pos + 28, center_y, text=label, anchor="w",
+                    fill=color, font=("Segoe UI", 9),
+                )
+                x_pos = self.legend_canvas.bbox(item)[2] + 18
+            self.legend_canvas.configure(scrollregion=(0, 0, x_pos, center_y * 2))
+            self.legend_canvas.xview_moveto(0)
 
         self.canvas.draw_idle()
 

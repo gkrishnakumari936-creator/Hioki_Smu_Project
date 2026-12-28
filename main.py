@@ -178,29 +178,35 @@ stripe = tk.Frame(card, bg=PURPLE, height=7)
 stripe.pack(side="top", fill="x")
 card_body = tk.Frame(card, bg=SELECTOR_CARD)
 card_body.pack(fill="both", expand=True, padx=28, pady=24)
-tk.Label(card_body, text="SELECTED MEASUREMENT", bg=SELECTOR_CARD, fg=SELECTOR_MUTED,
+card_body.columnconfigure(0, weight=1)
+card_details_frame = tk.Frame(card_body, bg=SELECTOR_CARD)
+card_details_frame.grid(row=0, column=0, sticky="w")
+tk.Label(card_details_frame, text="SELECTED MEASUREMENT", bg=SELECTOR_CARD, fg=SELECTOR_MUTED,
          font=(FONT, 10, "bold")).pack(anchor="w", pady=(0, 14))
-badge = tk.Label(card_body, bg=PURPLE, fg="white", font=(FONT, 13, "bold"),
+badge = tk.Label(card_details_frame, bg=PURPLE, fg="white", font=(FONT, 13, "bold"),
                  padx=16, pady=7)
 badge.pack(anchor="w", pady=(0, 12))
-card_title = tk.Label(card_body, bg=SELECTOR_CARD, fg=SELECTOR_CARD_TEXT,
+card_title = tk.Label(card_details_frame, bg=SELECTOR_CARD, fg=SELECTOR_CARD_TEXT,
                       font=(FONT, 21, "bold"), justify="left")
 card_title.pack(anchor="w")
-card_subtitle = tk.Label(card_body, bg=SELECTOR_CARD, font=(FONT, 10, "bold"),
+card_subtitle = tk.Label(card_details_frame, bg=SELECTOR_CARD, font=(FONT, 10, "bold"),
                          justify="left", wraplength=600)
 card_subtitle.pack(anchor="w", pady=(5, 10))
-card_description = tk.Label(card_body, bg=SELECTOR_CARD, fg=SELECTOR_MUTED,
+card_description = tk.Label(card_details_frame, bg=SELECTOR_CARD, fg=SELECTOR_MUTED,
                             font=(FONT, 12), wraplength=600, justify="left")
 card_description.pack(anchor="w", pady=(0, 20))
 open_button = tk.Button(card_body, text="Open measurement  →", fg="white",
                         activeforeground="white", cursor="hand2", relief="flat",
                         font=(FONT, 11, "bold"), padx=18, pady=10,
                         command=lambda: show_measurement(selection.get()))
-open_button.pack(anchor="w")
+open_button.grid(row=0, column=1, sticky="e", padx=(16, 0), pady=(24, 0))
 
 
 def arrange_selector(event):
     width = min(1150, max(530, event.width - 80))
+    detail_width = max(150, width - 72 - open_button.winfo_reqwidth() - 16)
+    card_description.configure(wraplength=detail_width)
+    card_subtitle.configure(wraplength=detail_width)
     shell.place_configure(width=width, rely=0.06 if event.height < 650 else 0.10,
                           anchor="n")
     shell.columnconfigure(0, weight=1)
@@ -233,8 +239,33 @@ active_view = None
 def create_view(name, frame):
     if name == "CV Measurement":
         import smu_hioki_ui
-        parent = scrollable_content(frame, minimum_width=1000)
+        # Tk reports pixels per inch after Windows display scaling.
+        scale = frame.winfo_fpixels("1i") / 96.0
+        combined = {}
+
+        def minimum_combined_height():
+            app = combined.get("app")
+            current_scale = frame.winfo_fpixels("1i") / 96.0
+            if app is None:
+                return round(680 * current_scale)
+            controls_height = sum(
+                child.winfo_reqheight()
+                for child in app.pack_slaves() if child is not app.graph_frame
+            )
+            # Reserve room for the graph, its title and the surrounding padding.
+            return round(controls_height + (380 + 48) * current_scale)
+
+        parent = scrollable_content(
+            frame, minimum_width=round(900 * scale),
+            minimum_height=minimum_combined_height, always_show_vertical=True,
+            vertical_colors=("#45627B", "#D9E3EB")
+        )
         app = smu_hioki_ui.Sheet2App(parent)
+        combined["app"] = app
+        parent.after_idle(parent.refresh_viewport)
+        for child in app.pack_slaves():
+            if child is not app.graph_frame:
+                child.bind("<Configure>", lambda event: parent.after_idle(parent.refresh_viewport), add="+")
         return app, app.shutdown_logic
     if name == "IV Measurement":
         import smu_ui
