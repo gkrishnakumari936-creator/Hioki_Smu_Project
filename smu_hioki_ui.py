@@ -6,6 +6,7 @@ import time
 import tkinter as tk
 from window_layout import fit_window
 from tkinter import ttk, messagebox
+from tkinter import font as tkfont
 
 import numpy as np
 from matplotlib.colors import to_rgba
@@ -478,22 +479,70 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         status_frame.pack(fill="x", padx=12, pady=6)
 
         self.status_var = tk.StringVar(value="SMU and Hioki disconnected. Connect both to enable measurements.")
-        ttk.Label(status_frame, textvariable=self.status_var).pack(
-            side="left", padx=10, pady=5
-        )
+        status_label = ttk.Label(status_frame, textvariable=self.status_var, justify="left")
 
         self.point_status_var = tk.StringVar(value="Points: 0 / 0")
-        ttk.Label(status_frame, textvariable=self.point_status_var).pack(
-            side="left", padx=20
+        points_label = ttk.Label(status_frame, textvariable=self.point_status_var)
+        scroll_hint = tk.Label(
+            status_frame, text="Scroll for full graph ↓",
+            bg=CARD, fg=HEADER, font=("Segoe UI", 9),
         )
 
         self.live_var = tk.StringVar(value="V = ---     Cs = ---     Cp = ---")
-        tk.Label(
+        live_label = tk.Label(
             status_frame,
             textvariable=self.live_var,
             font=("Consolas", 11, "bold"),
-            bg=CARD, fg=BLUE,
-        ).pack(side="right", padx=10)
+            bg=CARD, fg=BLUE, justify="left", anchor="w",
+        )
+        status_font = tkfont.Font(font=FONT)
+        hint_font = tkfont.Font(font=("Segoe UI", 9))
+        live_font = tkfont.Font(font=("Consolas", 11, "bold"))
+        status_layout = {"mode": None, "pending": None}
+
+        def fit_status():
+            status_layout["pending"] = None
+            if not status_frame.winfo_exists():
+                return
+            width = max(100, status_frame.winfo_width() - 24)
+            first_width = status_font.measure(self.status_var.get()) + 20
+            points_width = status_font.measure(self.point_status_var.get()) + 20
+            hint_width = hint_font.measure("Scroll for full graph ↓") + 16
+            live_width = live_font.measure(self.live_var.get()) + 20
+            if first_width + points_width + hint_width + live_width <= width:
+                mode = 1
+            elif first_width + points_width + hint_width <= width:
+                mode = 2
+            else:
+                mode = 3
+            if mode != status_layout["mode"]:
+                status_layout["mode"] = mode
+                for label in (status_label, points_label, scroll_hint, live_label):
+                    label.grid_forget()
+                status_frame.columnconfigure(0, weight=1)
+                status_label.grid(row=0, column=0, sticky="w", padx=10, pady=5,
+                                  columnspan=1 if mode < 3 else 4)
+                if mode < 3:
+                    points_label.grid(row=0, column=1, padx=6)
+                    scroll_hint.grid(row=0, column=2, padx=6)
+                else:
+                    points_label.grid(row=1, column=0, sticky="w", padx=10)
+                    scroll_hint.grid(row=1, column=1, columnspan=3, sticky="w", padx=6)
+                live_label.grid(row=0 if mode == 1 else (1 if mode == 2 else 2),
+                                column=3 if mode == 1 else 0,
+                                columnspan=1 if mode == 1 else 4,
+                                sticky="e" if mode == 1 else "w", padx=10, pady=4)
+            status_label.configure(wraplength=max(80, width - 20) if mode == 3 else 0)
+            live_label.configure(wraplength=max(80, width - 20) if live_width > width else 0)
+
+        def queue_status_fit(*_args):
+            if status_layout["pending"] is None:
+                status_layout["pending"] = status_frame.after_idle(fit_status)
+
+        status_frame.bind("<Configure>", queue_status_fit, add="+")
+        for variable in (self.status_var, self.point_status_var, self.live_var):
+            variable.trace_add("write", queue_status_fit)
+        queue_status_fit()
 
         # ---------------- graph ----------------
         graph_frame = ttk.LabelFrame(self, text="Cs / Cp vs Voltage")
@@ -549,24 +598,28 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         # The Cs / Cp lines are created per sweep in new_run(), so every
         # frequency gets its own pair of lines on this same graph.
 
-        # Keep the legend outside the axes. Its width may grow with overlays,
-        # but its height stays fixed and the curves retain the full plot area.
-        legend_frame = ttk.Frame(graph_frame)
-        legend_frame.pack(fill="x", padx=8)
-        legend_height = max(24, round(24 * self.winfo_fpixels("1i") / 96.0))
-        self.legend_canvas = tk.Canvas(
-            legend_frame, height=legend_height, bg=CARD, highlightthickness=0
-        )
-        self.legend_canvas.pack(fill="x")
-        self.legend_canvas.bind(
-            "<ButtonPress-1>", lambda event: self.legend_canvas.scan_mark(event.x, event.y)
-        )
-        self.legend_canvas.bind(
-            "<B1-Motion>", lambda event: self.legend_canvas.scan_dragto(event.x, event.y, gain=1)
-        )
         self._legend_signature = None
         self.canvas = FigureCanvasTkAgg(self.figure, master=graph_frame)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        def fit_axis_margins(width=None):
+            widget = self.canvas.get_tk_widget()
+            width = width or widget.winfo_width()
+            if width < 100:
+                return
+            scale = self.winfo_fpixels("1i") / 96.0
+            renderer = self.canvas.get_renderer()
+
+            def margin_for(axis):
+                label_width = max(
+                    (label.get_window_extent(renderer).width for label in axis.get_yticklabels()),
+                    default=0,
+                )
+                return min(0.38, max(88 * scale, label_width + 42 * scale) / width)
+
+            self.figure.subplots_adjust(left=margin_for(self.ax), right=1 - margin_for(self.ax2))
+
+        self._fit_axis_margins = fit_axis_margins
 
         def fit_graph_to_canvas(event=None):
             # TkAgg resizes the figure with the widget. Adapt only the plot
@@ -577,17 +630,19 @@ class Sheet2App(Sheet2Logic, tk.Frame):
             if width < 100 or height < 80:
                 return
             scale = self.winfo_fpixels("1i") / 96.0
-            left = min(0.30, 88 * scale / width)
-            right = 1 - min(0.30, 88 * scale / width)
             bottom = min(0.35, 50 * scale / height)
             top = 1 - min(0.25, 36 * scale / height)
-            self.figure.subplots_adjust(left=left, right=right, bottom=bottom, top=top)
+            self.figure.subplots_adjust(bottom=bottom, top=top)
             for axis in (self.ax, self.ax2):
                 axis.yaxis.set_major_locator(MaxNLocator(
                     nbins=max(2, min(8, int(height * (top - bottom) / (24 * scale))))
                 ))
                 axis.tick_params(axis="y", labelsize=9)
             self.ax.tick_params(axis="x", labelsize=9)
+            fit_axis_margins(width)
+            if getattr(self, "_legend_handles", None):
+                self._last_legend_place = 0.0
+                self.place_graph_legend(self._legend_handles)
             self.canvas.draw_idle()
 
         self.canvas.mpl_connect("resize_event", fit_graph_to_canvas)
@@ -1096,7 +1151,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
     # ========================================================
 
     def fit_axis(self, ax, values):
-        """Scale one Y axis to its own readings only."""
+        """Fit one Y axis to all valid readings."""
         if not values:
             ax.set_ylim(0.0, 1.0)
             return
@@ -1106,6 +1161,51 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         else:
             margin = (ymax - ymin) * 0.05
         ax.set_ylim(ymin - margin, ymax + margin)
+
+    def place_graph_legend(self, handles):
+        """Choose a quiet location inside the axes using both sets of curves."""
+        legend = self.ax2.get_legend()
+        if legend is None or self.ax.bbox.width < 100 or self.ax.bbox.height < 80:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_legend_place", 0.0) < 0.8:
+            return
+        self._last_legend_place = now
+        renderer = self.canvas.get_renderer()
+        samples = []
+        for line in handles:
+            xy = line.get_xydata()
+            if not len(xy):
+                continue
+            if len(xy) > 2000:
+                xy = xy[np.linspace(0, len(xy) - 1, 2000, dtype=int)]
+            points = line.get_transform().transform(xy)
+            if len(points) > 1:
+                points = np.concatenate((points, (points[:-1] + points[1:]) / 2))
+            samples.append(points[np.isfinite(points).all(axis=1)])
+        points = np.concatenate(samples) if samples else np.empty((0, 2))
+        positions = (
+            "upper right", "upper left", "lower right", "lower left",
+            "center right", "center left", "upper center", "lower center",
+        )
+        current = getattr(self, "_legend_position", None)
+        best_position, best_score = positions[0], float("inf")
+        for position in positions:
+            legend.set_loc(position)
+            box = legend.get_window_extent(renderer).padded(3)
+            if len(points):
+                hits = np.count_nonzero(
+                    (points[:, 0] >= box.x0) & (points[:, 0] <= box.x1) &
+                    (points[:, 1] >= box.y0) & (points[:, 1] <= box.y1)
+                )
+            else:
+                hits = 0
+            # Prefer the current position on ties to prevent jumping.
+            score = hits * 10 + (0 if position == current else 1)
+            if score < best_score:
+                best_position, best_score = position, score
+        legend.set_loc(best_position)
+        self._legend_position = best_position
 
     def update_graph(self):
 
@@ -1179,6 +1279,7 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         self.fit_axis(self.ax2, cp_shown)      # right = Cp
         self.ax.get_yaxis().set_visible(show_cs)
         self.ax2.get_yaxis().set_visible(show_cp)
+        self._fit_axis_margins()
 
         # ---- X axis: the whole sweep range, or the data if no sweep yet ----
         any_points = bool(all_x_shown)
@@ -1213,23 +1314,23 @@ class Sheet2App(Sheet2Logic, tk.Frame):
         )
         if signature != self._legend_signature:
             self._legend_signature = signature
-            self.legend_canvas.delete("all")
-            center_y = int(self.legend_canvas.cget("height")) / 2
-            x_pos = 8
-            dashes = {"--": (5, 3), "-.": (5, 2, 1, 2), ":": (1, 3)}
-            for label, color, style in signature:
-                options = {"dash": dashes[style]} if style in dashes else {}
-                self.legend_canvas.create_line(
-                    x_pos, center_y, x_pos + 22, center_y,
-                    fill=color, width=2, **options
+            old_legend = self.ax2.get_legend()
+            if old_legend is not None:
+                old_legend.remove()
+            if handles:
+                legend = self.ax2.legend(
+                    handles=handles, loc="upper right", fontsize=9,
+                    ncol=max(1, math.ceil(len(handles) / 8)),
+                    framealpha=0.85, facecolor="white",
+                    edgecolor=BORDER, borderpad=0.4,
+                    labelspacing=0.3, handlelength=2, borderaxespad=0.4,
                 )
-                item = self.legend_canvas.create_text(
-                    x_pos + 28, center_y, text=label, anchor="w",
-                    fill=color, font=("Segoe UI", 9),
-                )
-                x_pos = self.legend_canvas.bbox(item)[2] + 18
-            self.legend_canvas.configure(scrollregion=(0, 0, x_pos, center_y * 2))
-            self.legend_canvas.xview_moveto(0)
+                legend.set_zorder(9)
+                self._last_legend_place = 0.0
+
+        self._legend_handles = handles
+        if handles:
+            self.place_graph_legend(handles)
 
         self.canvas.draw_idle()
 

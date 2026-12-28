@@ -258,7 +258,7 @@ def create_view(name, frame):
         parent = scrollable_content(
             frame, minimum_width=round(900 * scale),
             minimum_height=minimum_combined_height, always_show_vertical=True,
-            vertical_colors=("#45627B", "#D9E3EB")
+            vertical_colors=("#45627B", "#D9E3EB"), mousewheel=True, arrows_only=True
         )
         app = smu_hioki_ui.Sheet2App(parent)
         combined["app"] = app
